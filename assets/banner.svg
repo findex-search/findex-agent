@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1e3a8a"/><stop offset="1" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3b82f6"/><stop offset="1" stop-color="#1e3a8a"/>
+    </linearGradient>
+  </defs>
+  <rect width="1280" height="320" rx="24" fill="url(#bg)"/>
+  <g opacity="0.08" fill="#ffffff">
+    <rect x="760" y="40" width="420" height="22" rx="11"/><rect x="820" y="90" width="300" height="22" rx="11"/>
+    <rect x="700" y="140" width="380" height="22" rx="11"/><rect x="860" y="190" width="260" height="22" rx="11"/>
+    <rect x="780" y="240" width="340" height="22" rx="11"/>
+  </g>
+  <g transform="translate(80,80)">
+    <rect width="160" height="160" rx="35" fill="url(#lg)"/>
+    <rect x="27.5" y="37.5" width="65" height="11" rx="5.5" fill="#ffffff" opacity="0.95"/>
+    <rect x="27.5" y="58.75" width="50" height="11" rx="5.5" fill="#ffffff" opacity="0.75"/>
+    <rect x="27.5" y="80" width="37.5" height="11" rx="5.5" fill="#ffffff" opacity="0.55"/>
+    <circle cx="95" cy="90" r="27.5" fill="none" stroke="#fbbf24" stroke-width="12.5"/>
+    <line x1="115" y1="110" x2="135" y2="130" stroke="#fbbf24" stroke-width="15" stroke-linecap="round"/>
+  </g>
+  <text x="290" y="160" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="72" font-weight="700" fill="#ffffff">findex agent</text>
+  <text x="292" y="215" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="30" fill="#cbd5e1">Indexes a Device and syncs it to your Server</text>
+</svg>
