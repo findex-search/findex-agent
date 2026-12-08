@@ -14,6 +14,7 @@ use prost::Message as _;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::scan::{self, Mode, Scanned};
+use crate::source::Source;
 use crate::state::State;
 
 type Ws =
@@ -195,6 +196,7 @@ async fn handshake(
 async fn reconcile(
     ws: &mut Ws,
     root: &Path,
+    source: &mut Source,
     mode: Mode,
     volume_id: u64,
     seq: &mut u64,
@@ -212,9 +214,10 @@ async fn reconcile(
     // The Scan runs on its own thread and hands over full Batches through a bounded channel.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<EntryRecord>>(4);
     let root_owned = root.to_path_buf();
+    let walk = source.take_walk()?;
     let scan_task = tokio::task::spawn_blocking(move || {
         let mut buf = Vec::with_capacity(BATCH_SIZE);
-        let out = scan::scan(&root_owned, mode, |rec| {
+        let out = walk.run(&root_owned, mode, |rec| {
             buf.push(rec);
             if buf.len() == BATCH_SIZE {
                 tx.blocking_send(std::mem::take(&mut buf))
@@ -277,12 +280,13 @@ async fn changes_since(
 pub(crate) async fn sync_root(
     state: &State,
     root: &Path,
+    mut source: Source,
     mode: Mode,
     watch: bool,
 ) -> anyhow::Result<u64> {
     let url = state.server_url()?;
+    let volume_id = source.volume_id(root)?;
     let (mut ws, reply) = handshake(state, &url, None).await?;
-    let volume_id = scan::volume_of(root)?;
     // Windows canonical paths carry a `\\?\` prefix; users never see it, so neither should paths.
     let shown = root.to_string_lossy();
     let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown);
@@ -310,7 +314,12 @@ pub(crate) async fn sync_root(
     let mut cursor = resume.map(|v| v.cursor.clone()).unwrap_or_default();
 
     let started = std::time::Instant::now();
-    let mut synced = match changes_since(root, cursor.clone()).await? {
+    let journal = if source.is_local() {
+        changes_since(root, cursor.clone()).await?
+    } else {
+        None
+    };
+    let mut synced = match journal {
         Some((changes, next)) if !cursor.is_empty() => {
             tracing::info!(
                 changes = changes.len(),
@@ -323,7 +332,8 @@ pub(crate) async fn sync_root(
             n
         }
         _ => {
-            let (n, next) = reconcile(&mut ws, root, mode, volume_id, &mut seq).await?;
+            let (n, next) =
+                reconcile(&mut ws, root, &mut source, mode, volume_id, &mut seq).await?;
             cursor = next;
             n
         }
@@ -373,7 +383,8 @@ pub(crate) async fn sync_root(
                 }
                 last_gap = Some(std::time::Instant::now());
                 tracing::warn!("journal gap: running a full Reconcile");
-                let (n, next) = reconcile(&mut ws, root, mode, volume_id, &mut seq).await?;
+                let (n, next) =
+                    reconcile(&mut ws, root, &mut source, mode, volume_id, &mut seq).await?;
                 synced += n;
                 tracing::info!(entries = n, total = synced, "reconciled after a gap");
                 cursor = next;

@@ -37,8 +37,8 @@ pub(crate) fn volume_of(root: &Path) -> anyhow::Result<u64> {
     Ok(std::fs::metadata(root)?.dev())
 }
 
-/// Walks `root`, calling `emit` for every Entry. Doesn't cross into other filesystems and never
-/// follows links.
+/// Walks `root`, calling `emit` for every Entry except the `excludes` subtrees. Doesn't cross
+/// into other filesystems and never follows links.
 ///
 /// # Errors
 /// Fails if `root` can't be read; unreadable children are skipped.
@@ -46,6 +46,7 @@ pub(crate) fn volume_of(root: &Path) -> anyhow::Result<u64> {
 pub(crate) fn scan(
     root: &Path,
     mode: Mode,
+    excludes: &[std::path::PathBuf],
     mut emit: impl FnMut(EntryRecord) -> anyhow::Result<()>,
 ) -> anyhow::Result<Scanned> {
     use std::os::unix::ffi::OsStrExt as _;
@@ -59,6 +60,8 @@ pub(crate) fn scan(
     for item in walkdir::WalkDir::new(root)
         .follow_links(false)
         .same_file_system(true)
+        .into_iter()
+        .filter_entry(|e| !excludes.iter().any(|x| e.path() == x))
     {
         let Ok(e) = item else {
             skipped += 1;
@@ -180,8 +183,13 @@ pub(crate) fn volume_of(root: &Path) -> anyhow::Result<u64> {
 pub(crate) fn scan(
     root: &Path,
     mode: Mode,
+    excludes: &[std::path::PathBuf],
     mut emit: impl FnMut(EntryRecord) -> anyhow::Result<()>,
 ) -> anyhow::Result<Scanned> {
+    anyhow::ensure!(
+        excludes.is_empty(),
+        "excluded folders aren't supported on NTFS volumes yet"
+    );
     let letter = letter(root)?;
     let journal = crate::ntfs::Volume::open(letter)?.journal()?;
     let mut buf = vec![0u64; 8 * 1024]; // 64 KB

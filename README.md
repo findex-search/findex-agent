@@ -13,6 +13,7 @@ Part of **[findex](https://github.com/findex-search)**, a self-hosted, multi-dev
 ```sh
 findex-agent enroll <state-dir> <code>           # code from `findex-server enroll`
 findex-agent sync <state-dir> <folder> [--watch] # Windows: a whole volume such as C:\\
+findex-agent scan <folder> [--exclude <path>]…   # walk to stdout (pipe format) for a sync elsewhere
 ```
 
 On Windows, `--watch` follows the NTFS change journal, so a running Agent sends changes within
