@@ -3,11 +3,13 @@
 //! a Watch keeps following changes where the Change Source allows.
 
 mod client;
+mod conn;
 mod dirinfo;
 #[cfg(windows)]
 mod ntfs;
 pub mod pipe;
 mod scan;
+mod serve;
 mod source;
 mod state;
 mod usn;
@@ -16,6 +18,7 @@ use std::path::Path;
 
 pub use client::Fatal;
 pub use scan::Mode;
+pub use serve::Serve;
 pub use source::Source;
 
 /// Installs the ring TLS provider for wss:// Server URLs once per process (no-op afterwards).
@@ -40,7 +43,8 @@ pub async fn enroll(state_dir: &Path, code: &str) -> anyhow::Result<()> {
 /// Syncs `root` once (catch-up from the Server's Cursor where possible, else a full Reconcile)
 /// and returns the Entry count; with `watch`, keeps following changes and reconnects until a
 /// [`Fatal`] refusal. `source` says who walks `root`: this process, or a helper through a pipe
-/// (one-shot only).
+/// (one-shot only). `serve` keeps a one-shot sync connected afterwards (with `resync`) and says
+/// whether File content may be served while connected.
 ///
 /// # Errors
 /// Unreadable state or root, network failures (one-shot only), and [`Fatal`] refusals.
@@ -50,23 +54,35 @@ pub async fn sync(
     source: Source,
     mode: Mode,
     watch: bool,
+    serve: &Serve,
 ) -> anyhow::Result<u64> {
     let st = state::State::open(state_dir)?;
-    match (watch, source) {
-        (true, Source::Local { excludes }) => watch_forever(&st, root, &excludes, mode).await,
-        (true, Source::Piped(..)) => anyhow::bail!("a piped scan can't be watched"),
-        (false, source) => client::sync_root(&st, root, source, mode, false).await,
+    // The Agent's own state (Device Credential) is never served, even inside an Index Root.
+    let mut serve = serve.clone();
+    if let Ok(dir) = std::fs::canonicalize(state_dir) {
+        serve.deny.push(dir);
+    }
+    let serve = &serve;
+    let stay = watch || serve.resync.is_some();
+    match (stay, source) {
+        (true, Source::Local { excludes }) => {
+            stay_connected(&st, root, &excludes, mode, watch, serve).await
+        }
+        (true, Source::Piped(..)) => anyhow::bail!("a piped scan can't stay connected"),
+        (false, source) => client::sync_root(&st, root, source, mode, false, serve).await,
     }
 }
 
-/// Keeps a Watch running for days: reconnects with exponential backoff (5 s up to 10 min, reset
+/// Keeps a Watch (or a serving Agent) running for days: reconnects with exponential backoff (5 s up to 10 min, reset
 /// after a session that lasted 10 minutes) when the Server or the network goes away. Stops only
 /// on refusals retrying can't fix ([`client::Fatal`]).
-async fn watch_forever(
+async fn stay_connected(
     st: &state::State,
     root: &Path,
     excludes: &[std::path::PathBuf],
     mode: Mode,
+    watch: bool,
+    serve: &Serve,
 ) -> anyhow::Result<u64> {
     const FIRST: std::time::Duration = std::time::Duration::from_secs(5);
     const MAX: std::time::Duration = std::time::Duration::from_secs(600);
@@ -81,11 +97,12 @@ async fn watch_forever(
                 excludes: excludes.to_vec(),
             },
             mode,
-            true,
+            watch,
+            serve,
         )
         .await
         else {
-            continue; // a Watch only returns on errors
+            continue; // staying connected only ends on errors
         };
         if e.downcast_ref::<client::Fatal>().is_some() {
             return Err(e);

@@ -174,7 +174,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -230,7 +230,7 @@ dependencies = [
 [[package]]
 name = "findex-catalog"
 version = "0.0.0"
-source = "git+https://github.com/findex-search/findex-core?tag=v0.1.0#51d76f582370e298180c8f2462a73d8b83311909"
+source = "git+https://github.com/findex-search/findex-core?tag=v0.6.0#cb00a8a940f26281deb02f4c2237cd368539b804"
 dependencies = [
  "findex-proto",
  "rusqlite",
@@ -240,7 +240,7 @@ dependencies = [
 [[package]]
 name = "findex-proto"
 version = "0.0.0"
-source = "git+https://github.com/findex-search/findex-core?tag=v0.1.0#51d76f582370e298180c8f2462a73d8b83311909"
+source = "git+https://github.com/findex-search/findex-core?tag=v0.6.0#cb00a8a940f26281deb02f4c2237cd368539b804"
 dependencies = [
  "prost",
  "prost-build",
@@ -250,7 +250,7 @@ dependencies = [
 [[package]]
 name = "findex-sync"
 version = "0.0.0"
-source = "git+https://github.com/findex-search/findex-core?tag=v0.1.0#51d76f582370e298180c8f2462a73d8b83311909"
+source = "git+https://github.com/findex-search/findex-core?tag=v0.6.0#cb00a8a940f26281deb02f4c2237cd368539b804"
 dependencies = [
  "ed25519-dalek",
  "findex-catalog",
@@ -811,7 +811,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -976,7 +976,7 @@ dependencies = [
  "fastrand",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1213,7 +1213,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

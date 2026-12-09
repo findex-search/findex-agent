@@ -15,7 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
     FileAttributeTagInfo, FileBasicInfo, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo,
     FileIdType, FileStandardInfo, GetFileInformationByHandleEx, GetVolumeInformationW,
-    OPEN_EXISTING, OpenFileById,
+    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, OPEN_EXISTING, OpenFileById,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
@@ -322,4 +322,39 @@ pub(crate) fn stat_by_id(volume_hint: &Handle, frn: u64) -> io::Result<Stat> {
         created: basic.CreationTime,
         modified: basic.LastWriteTime,
     })
+}
+
+/// The volume GUID path (`\\?\Volume{GUID}\`) of the Volume whose top folder is `root`; `None`
+/// when `root` is a folder inside a Volume, or the Volume has no GUID path (network shares).
+pub(crate) fn volume_guid_path(root: &std::path::Path) -> Option<String> {
+    let shown = root.to_string_lossy();
+    let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown);
+    let w = wide(shown);
+    let mut top = [0u16; 261];
+    // SAFETY: `w` is NUL-terminated and outlives the call; `top` is writable for its length.
+    let ok =
+        unsafe { GetVolumePathNameW(w.as_ptr(), top.as_mut_ptr(), u32::try_from(top.len()).ok()?) };
+    if ok == 0 {
+        return None;
+    }
+    let end = top.iter().position(|&c| c == 0).unwrap_or(top.len());
+    let top_str = String::from_utf16_lossy(&top[..end]);
+    if top_str.trim_end_matches('\\') != shown.trim_end_matches('\\') {
+        return None;
+    }
+    let mut guid = [0u16; 64];
+    // SAFETY: `top` is the NUL-terminated mount point returned above; `guid` is writable for
+    // its length (a GUID path needs 50 characters including the NUL).
+    let ok = unsafe {
+        GetVolumeNameForVolumeMountPointW(
+            top.as_ptr(),
+            guid.as_mut_ptr(),
+            u32::try_from(guid.len()).ok()?,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let end = guid.iter().position(|&c| c == 0).unwrap_or(guid.len());
+    Some(String::from_utf16_lossy(&guid[..end]))
 }

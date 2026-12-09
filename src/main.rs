@@ -6,7 +6,10 @@
 //! - `findex-agent sync <state-dir> <index-root> [--active] [--watch]`: sync the Index Root (catch
 //!   up from the Server's Cursor where the Change Source allows, else a full Reconcile); `--watch`
 //!   keeps following changes (NTFS journal). Quiet Mode unless `--active`. `--exclude <path>`
-//!   (repeatable, Unix) skips a subtree.
+//!   (repeatable, Unix) skips a subtree. `--serve [--resync-minutes <n>]` stays connected after
+//!   the sync and reconciles every n minutes (default 60). `--allow-transfers` lets the Server
+//!   fetch File content (opening Results) while connected; `--transfer-deny <path>` (repeatable)
+//!   never serves a subtree. Keys and credential files are never served.
 //! - `findex-agent scan <index-root> [--active] [--exclude <path>]…`: write the walk to stdout
 //!   in the pipe format (`findex_agent::pipe`), for a sync run in another process.
 
@@ -49,7 +52,18 @@ async fn main() -> anyhow::Result<()> {
             let source = findex_agent::Source::Local {
                 excludes: excludes(&args),
             };
-            let n = findex_agent::sync(&dir, &root, source, mode, watch).await?;
+            let serve = findex_agent::Serve {
+                transfers: args.iter().any(|a| a == "--allow-transfers"),
+                deny: values(&args, "--transfer-deny"),
+                resync: args.iter().any(|a| a == "--serve").then(|| {
+                    let minutes = values(&args, "--resync-minutes")
+                        .first()
+                        .and_then(|m| m.to_str()?.parse::<u64>().ok())
+                        .unwrap_or(60);
+                    std::time::Duration::from_secs(minutes.max(1) * 60)
+                }),
+            };
+            let n = findex_agent::sync(&dir, &root, source, mode, watch, &serve).await?;
             println!(
                 "synced {n} entries from {} in {:.1}s ({mode:?} Mode)",
                 root.display(),
@@ -77,8 +91,13 @@ async fn main() -> anyhow::Result<()> {
 
 /// Every `--exclude <path>` argument.
 fn excludes(args: &[String]) -> Vec<PathBuf> {
+    values(args, "--exclude")
+}
+
+/// The value after every occurrence of `flag`.
+fn values(args: &[String], flag: &str) -> Vec<PathBuf> {
     args.windows(2)
-        .filter(|w| w[0] == "--exclude")
+        .filter(|w| w[0] == flag)
         .map(|w| PathBuf::from(&w[1]))
         .collect()
 }
