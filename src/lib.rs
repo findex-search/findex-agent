@@ -81,6 +81,15 @@ pub async fn sync(
     }
 }
 
+/// Tells the Server this Device is reachable, without syncing (a short connection).
+///
+/// # Errors
+/// Unreadable state, connection errors, [`Fatal`] refusals.
+pub async fn check_in(state_dir: &Path) -> anyhow::Result<()> {
+    let st = state::State::open(state_dir)?;
+    client::check_in(&st).await
+}
+
 /// Keeps this Device connected without syncing (it shows as `online`) until the future is
 /// dropped or a refusal ends it. Used by the Android app while it's on screen. `root` bounds
 /// what Transfers may serve, when `serve` allows any.

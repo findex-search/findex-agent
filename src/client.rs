@@ -496,3 +496,15 @@ pub(crate) async fn stay_online(state: &State, serve: &Serve, root: &Path) -> an
         }
     }
 }
+
+/// Connects, authenticates and hangs up: tells the Server this Device is reachable (its "last
+/// seen" moves) without syncing. Phones do this every few minutes instead of staying connected.
+///
+/// # Errors
+/// Connection or handshake errors, refusals.
+pub(crate) async fn check_in(state: &State) -> anyhow::Result<()> {
+    let url = state.server_url()?;
+    let (mut ws, _reply) = handshake(state, &url, None).await?;
+    ws.close(None).await.ok();
+    Ok(())
+}
