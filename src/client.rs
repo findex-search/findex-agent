@@ -388,25 +388,38 @@ pub(crate) async fn sync_root(
         "a piped scan covers one index root"
     );
     let url = state.server_url()?;
-    let mut ids = Vec::with_capacity(roots.len());
+    let mut found: Vec<(PathBuf, u64)> = Vec::with_capacity(roots.len());
     for root in roots {
-        let id = source.volume_id(root)?;
+        // A root that's gone (an unplugged disk) is skipped; the others still sync.
+        let id = match source.volume_id(root) {
+            Ok(id) => id,
+            Err(e) if roots.len() > 1 => {
+                tracing::warn!(root = %root.display(), error = format!("{e:#}"), "index root unavailable; skipped");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         // Two roots on one Volume would share its Batch sequence, and each one's Reconcile
         // would delete the other's Entries.
-        if let Some(i) = ids.iter().position(|&x| x == id) {
+        if let Some((other, _)) = found.iter().find(|(_, x)| *x == id) {
             anyhow::bail!(
                 "{} and {} are on the same volume; index their common folder instead",
-                roots[i].display(),
+                other.display(),
                 root.display()
             );
         }
-        ids.push(id);
+        found.push((root.clone(), id));
     }
+    anyhow::ensure!(!found.is_empty(), "none of the index roots is available");
     let (ws, reply) = handshake(state, &url, None).await?;
-    let mut conn = Conn::start(ws, serve.clone(), roots.to_vec());
-    let mut vols = Vec::with_capacity(roots.len());
-    for (root, id) in roots.iter().zip(ids) {
-        vols.push(announce(&conn, &reply, root, id).await?);
+    let mut conn = Conn::start(
+        ws,
+        serve.clone(),
+        found.iter().map(|(r, _)| r.clone()).collect(),
+    );
+    let mut vols = Vec::with_capacity(found.len());
+    for (root, id) in &found {
+        vols.push(announce(&conn, &reply, root, *id).await?);
     }
 
     let control = serve.control.clone();

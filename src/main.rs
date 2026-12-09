@@ -51,8 +51,20 @@ async fn main() -> anyhow::Result<()> {
             // Absolute, so the announced Mount Point and display paths are unambiguous.
             // Every path after the state folder, up to the first flag, is an Index Root.
             let mut roots = Vec::new();
-            for r in args.iter().skip(2).take_while(|a| !a.starts_with("--")) {
-                roots.push(std::fs::canonicalize(r).with_context(|| format!("index root {r}"))?);
+            let given: Vec<&String> = args
+                .iter()
+                .skip(2)
+                .take_while(|a| !a.starts_with("--"))
+                .collect();
+            for r in &given {
+                match std::fs::canonicalize(r) {
+                    Ok(p) => roots.push(p),
+                    // With several roots, one missing (an unplugged disk) doesn't stop the rest.
+                    Err(e) if given.len() > 1 => {
+                        tracing::warn!(root = %r, error = %e, "index root not found; skipped");
+                    }
+                    Err(e) => return Err(e).with_context(|| format!("index root {r}")),
+                }
             }
             anyhow::ensure!(!roots.is_empty(), "missing <index-root>");
             let t = std::time::Instant::now();
