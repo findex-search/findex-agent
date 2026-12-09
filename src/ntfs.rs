@@ -588,6 +588,7 @@ pub(crate) fn disk_info(root: &std::path::Path) -> (findex_proto::v1::DiskInfo, 
         if let Some(disk) = u32_at(&buf, 8) {
             d.device = format!(r"\\.\PhysicalDrive{disk}");
             d.port = format!("disk{disk}");
+            crate::smart::fill(&mut d, &format!("/dev/pd{disk}"));
         }
     }
     (d, fs_name)

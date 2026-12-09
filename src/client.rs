@@ -471,3 +471,28 @@ pub(crate) async fn enroll_device(state: &State, code: &str) -> anyhow::Result<(
     ws.close(None).await.ok();
     Ok(())
 }
+
+/// Stays connected without syncing, so the Server shows this Device `online` (and can send it
+/// Transfer requests when `serve` allows them). Ends on errors; the caller decides to retry.
+///
+/// # Errors
+/// Connection, handshake or protocol errors, and [`Fatal`] refusals.
+pub(crate) async fn stay_online(state: &State, serve: &Serve, root: &Path) -> anyhow::Result<()> {
+    let url = state.server_url()?;
+    let (ws, _reply) = handshake(state, &url, None).await?;
+    let mut conn = Conn::start(ws, serve.clone(), root.to_path_buf());
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            m = conn.next() => match m {
+                Some(server_message::Body::Error(e)) if e.fatal => {
+                    return Err(Fatal(format!("server refused the session: {}", e.message)).into());
+                }
+                Some(_) => {}
+                None => anyhow::bail!("server closed the connection"),
+            },
+            _ = tick.tick() => conn.ping().await?,
+        }
+    }
+}

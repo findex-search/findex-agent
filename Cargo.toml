@@ -13,8 +13,8 @@ workspace = true
 [dependencies]
 anyhow = "1.0.105"
 ed25519-dalek = "3.0.0"
-findex-proto = { git = "https://github.com/findex-search/findex-core", tag = "v0.10.0" }
-findex-sync = { git = "https://github.com/findex-search/findex-core", tag = "v0.10.0" }
+findex-proto = { git = "https://github.com/findex-search/findex-core", tag = "v0.11.0" }
+findex-sync = { git = "https://github.com/findex-search/findex-core", tag = "v0.11.0" }
 futures-util = "0.3.34"
 getrandom = "0.4.4"
 # Live Thumbnails: memory-safe decoders only (no C codecs).
@@ -26,6 +26,7 @@ tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"]
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
+serde_json = "1.0.157"
 
 [target."cfg(unix)".dependencies]
 # statvfs and major/minor without unsafe (disk details for Sources).

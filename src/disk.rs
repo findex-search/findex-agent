@@ -277,10 +277,12 @@ mod unix {
                     v
                 });
         }
-        if d.device.is_empty()
-            && let Some(name) = dev.file_name()
-        {
-            d.device = format!("/dev/{}", name.to_string_lossy());
+        if let Some(name) = dev.file_name() {
+            let disk = format!("/dev/{}", name.to_string_lossy());
+            if d.device.is_empty() {
+                d.device.clone_from(&disk);
+            }
+            crate::smart::fill(d, &disk);
         }
     }
 }

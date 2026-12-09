@@ -13,6 +13,7 @@ mod ntfs;
 pub mod pipe;
 mod scan;
 mod serve;
+mod smart;
 mod source;
 mod state;
 mod thumbs;
@@ -78,6 +79,21 @@ pub async fn sync(
         (true, Source::Piped(..)) => anyhow::bail!("a piped scan can't stay connected"),
         (false, source) => client::sync_root(&st, root, source, mode, false, serve).await,
     }
+}
+
+/// Keeps this Device connected without syncing (it shows as `online`) until the future is
+/// dropped or a refusal ends it. Used by the Android app while it's on screen. `root` bounds
+/// what Transfers may serve, when `serve` allows any.
+///
+/// # Errors
+/// Unreadable state, connection errors, [`Fatal`] refusals.
+pub async fn stay_online(state_dir: &Path, root: &Path, serve: &Serve) -> anyhow::Result<()> {
+    let st = state::State::open(state_dir)?;
+    let mut serve = serve.clone();
+    if let Ok(dir) = std::fs::canonicalize(state_dir) {
+        serve.deny.push(dir);
+    }
+    client::stay_online(&st, &serve, root).await
 }
 
 /// Keeps a Watch (or a serving Agent) running for days: reconnects with exponential backoff (5 s up to 10 min, reset
