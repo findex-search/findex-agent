@@ -502,9 +502,18 @@ pub(crate) async fn stay_online(state: &State, serve: &Serve, root: &Path) -> an
 ///
 /// # Errors
 /// Connection or handshake errors, refusals.
-pub(crate) async fn check_in(state: &State) -> anyhow::Result<()> {
+pub(crate) async fn check_in(state: &State, push: Option<&str>) -> anyhow::Result<()> {
     let url = state.server_url()?;
     let (mut ws, _reply) = handshake(state, &url, None).await?;
+    if let Some(endpoint) = push {
+        send_raw(
+            &mut ws,
+            agent_message::Body::PushEndpoint(findex_proto::v1::PushEndpoint {
+                url: endpoint.to_owned(),
+            }),
+        )
+        .await?;
+    }
     ws.close(None).await.ok();
     Ok(())
 }

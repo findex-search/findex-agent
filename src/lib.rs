@@ -81,13 +81,14 @@ pub async fn sync(
     }
 }
 
-/// Tells the Server this Device is reachable, without syncing (a short connection).
+/// Tells the Server this Device is reachable, without syncing (a short connection), and, with
+/// `push`, where to wake it (a `UnifiedPush` endpoint; `Some("")` forgets it).
 ///
 /// # Errors
 /// Unreadable state, connection errors, [`Fatal`] refusals.
-pub async fn check_in(state_dir: &Path) -> anyhow::Result<()> {
+pub async fn check_in(state_dir: &Path, push: Option<&str>) -> anyhow::Result<()> {
     let st = state::State::open(state_dir)?;
-    client::check_in(&st).await
+    client::check_in(&st, push).await
 }
 
 /// Keeps this Device connected without syncing (it shows as `online`) until the future is
