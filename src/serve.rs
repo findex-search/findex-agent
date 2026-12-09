@@ -23,6 +23,8 @@ pub struct Serve {
     /// Stay connected after the sync and run a full Reconcile this often (for Change Sources
     /// without a journal). `None`: disconnect after the sync, unless watching.
     pub resync: Option<Duration>,
+    /// The UI's handle on this Agent (pause, sync now, status); `None` without a UI.
+    pub control: Option<std::sync::Arc<crate::control::Control>>,
 }
 
 /// Largest `TransferData` chunk.
@@ -65,6 +67,11 @@ pub(crate) type Reply = (u64, agent_message::Body);
 
 impl Transfers {
     /// True when a Transfer can send its next chunk now.
+    /// Transfers in progress.
+    pub(crate) fn count(&self) -> usize {
+        self.active.len()
+    }
+
     pub(crate) fn ready(&self) -> bool {
         self.active
             .values()

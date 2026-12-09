@@ -327,6 +327,13 @@ pub(crate) async fn sync_root(
     let mut seq = resume.map_or(0, |v| v.last_seq);
     let mut cursor = resume.map(|v| v.cursor.clone()).unwrap_or_default();
 
+    let control = serve.control.clone();
+    let phase = |p: crate::control::Phase| {
+        if let Some(c) = &control {
+            c.set(p, "");
+        }
+    };
+    phase(crate::control::Phase::Syncing);
     let started = std::time::Instant::now();
     let journal = if source.is_local() {
         changes_since(root, cursor.clone()).await?
@@ -353,6 +360,7 @@ pub(crate) async fn sync_root(
         }
     };
 
+    phase(crate::control::Phase::Idle);
     if watch || serve.resync.is_some() {
         // Quiet Mode batches a minute of changes per send: C:\ always has background churn.
         let interval = std::time::Duration::from_secs(if mode == Mode::Active { 1 } else { 60 });
@@ -375,7 +383,9 @@ pub(crate) async fn sync_root(
                 _ = tick.tick() => {
                     if !watch {
                         if serve.resync.is_some_and(|every| last_sync.elapsed() >= every) {
+                            phase(crate::control::Phase::Syncing);
                             let (n, _) = reconcile(&mut conn, root, &mut source, mode, volume_id, &mut seq).await?;
+                            phase(crate::control::Phase::Idle);
                             synced = n;
                             last_sync = std::time::Instant::now();
                             tracing::info!(entries = n, "reconciled");

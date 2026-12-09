@@ -11,10 +11,12 @@
 //!   fetch File content (opening Results) while connected, `--allow-thumbnails` lets it ask for
 //!   Live Thumbnails of images; `--transfer-deny <path>` (repeatable)
 //!   never serves a subtree. Keys and credential files are never served.
+//! - `--control [name]` on `sync`: serve the UI's control channel (pause, resume, sync now,
+//!   status); `findex-agent control <status|pause|resume|sync-now> [name]` talks to it.
 //! - `findex-agent scan <index-root> [--active] [--exclude <path>]…`: write the walk to stdout
 //!   in the pipe format (`findex_agent::pipe`), for a sync run in another process.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use findex_agent::Mode;
@@ -64,13 +66,39 @@ async fn main() -> anyhow::Result<()> {
                         .unwrap_or(60);
                     std::time::Duration::from_secs(minutes.max(1) * 60)
                 }),
+                control: None,
             };
+            let mut serve = serve;
+            // `--control [name]`: the UI's channel (pause, resume, sync now, status).
+            if let Some(i) = args.iter().position(|a| a == "--control") {
+                let name = args
+                    .get(i + 1)
+                    .filter(|n| !n.starts_with("--"))
+                    .cloned()
+                    .unwrap_or_else(|| default_control(&dir));
+                let control = std::sync::Arc::new(findex_agent::Control::default());
+                serve.control = Some(std::sync::Arc::clone(&control));
+                tokio::spawn(async move {
+                    if let Err(e) = findex_agent::ipc::serve(&name, control).await {
+                        tracing::error!(error = format!("{e:#}"), "control channel failed");
+                    }
+                });
+            }
             let n = findex_agent::sync(&dir, &root, source, mode, watch, &serve).await?;
             println!(
                 "synced {n} entries from {} in {:.1}s ({mode:?} Mode)",
                 root.display(),
                 t.elapsed().as_secs_f64()
             );
+        }
+        Some("control") => {
+            // `findex-agent control <status|pause|resume|sync-now> [name]`
+            let cmd = arg(1, "<status|pause|resume|sync-now>")?;
+            let name = args
+                .get(2)
+                .cloned()
+                .unwrap_or_else(|| default_control(Path::new(".")));
+            println!("{}", findex_agent::ipc::send(&name, &cmd).await?);
         }
         Some("scan") => {
             let mode = if args.iter().any(|a| a == "--active") {
@@ -102,4 +130,17 @@ fn values(args: &[String], flag: &str) -> Vec<PathBuf> {
         .filter(|w| w[0] == flag)
         .map(|w| PathBuf::from(&w[1]))
         .collect()
+}
+
+/// The control channel's default name: the named pipe on Windows, a socket in the state folder
+/// elsewhere.
+fn default_control(state_dir: &Path) -> String {
+    if cfg!(windows) {
+        findex_agent::ipc::PIPE.to_owned()
+    } else {
+        state_dir
+            .join("control.sock")
+            .to_string_lossy()
+            .into_owned()
+    }
 }

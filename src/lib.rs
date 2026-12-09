@@ -4,8 +4,10 @@
 
 mod client;
 mod conn;
+pub mod control;
 mod dirinfo;
 mod disk;
+pub mod ipc;
 #[cfg(windows)]
 mod ntfs;
 pub mod pipe;
@@ -15,10 +17,13 @@ mod source;
 mod state;
 mod thumbs;
 mod usn;
+#[cfg(windows)]
+mod winipc;
 
 use std::path::Path;
 
 pub use client::Fatal;
+pub use control::{Control, Phase};
 pub use scan::Mode;
 pub use serve::Serve;
 pub use source::Source;
@@ -90,9 +95,25 @@ async fn stay_connected(
     const MAX: std::time::Duration = std::time::Duration::from_secs(600);
     const HEALTHY: std::time::Duration = std::time::Duration::from_secs(600);
     let mut backoff = FIRST;
+    let control = serve.control.clone();
+    if let (Some(c), Ok(url)) = (&control, st.server_url()) {
+        c.set_server(&url);
+    }
     loop {
+        // Paused by the UI: stay disconnected until it resumes.
+        if let Some(c) = &control {
+            while c.paused() {
+                c.set(Phase::Paused, "");
+                c.changed().await;
+            }
+            c.set(Phase::Connecting, "");
+        }
+        let mode = match &control {
+            Some(c) if c.take_active() => Mode::Active,
+            _ => mode,
+        };
         let started = std::time::Instant::now();
-        let Err(e) = client::sync_root(
+        let session = client::sync_root(
             st,
             root,
             Source::Local {
@@ -101,9 +122,19 @@ async fn stay_connected(
             mode,
             watch,
             serve,
-        )
-        .await
-        else {
+        );
+        let result = match &control {
+            // Pause and "sync now" end the session; the loop then waits or reconnects at once.
+            Some(c) => tokio::select! {
+                r = session => r,
+                () = c.changed() => {
+                    backoff = FIRST;
+                    continue;
+                }
+            },
+            None => session.await,
+        };
+        let Err(e) = result else {
             continue; // staying connected only ends on errors
         };
         if e.downcast_ref::<client::Fatal>().is_some() {
@@ -121,6 +152,13 @@ async fn stay_connected(
             retry_secs = wait.as_secs(),
             "sync stopped; reconnecting"
         );
+        if let Some(c) = &control {
+            c.set(Phase::Waiting, format!("{e:#}"));
+            // "Sync now" or a pause cuts the wait short.
+            let _ = tokio::time::timeout(wait, c.changed()).await;
+            backoff = (backoff * 2).min(MAX);
+            continue;
+        }
         tokio::time::sleep(wait).await;
         backoff = (backoff * 2).min(MAX);
     }

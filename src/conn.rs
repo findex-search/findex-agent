@@ -156,6 +156,9 @@ async fn transfers(
                 None => return,
             },
         };
+        if let Some(c) = &serve.control {
+            c.set_transfers(t.count());
+        }
         if let Some((stream, body)) = reply {
             let m = AgentMessage {
                 body: Some(body),
