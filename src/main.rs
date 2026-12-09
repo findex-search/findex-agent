@@ -63,7 +63,7 @@ async fn main() -> anyhow::Result<()> {
             let serve = findex_agent::Serve {
                 transfers: args.iter().any(|a| a == "--allow-transfers"),
                 thumbnails: args.iter().any(|a| a == "--allow-thumbnails"),
-                deny: values(&args, "--transfer-deny"),
+                deny: deny_list(&args),
                 resync: args.iter().any(|a| a == "--serve").then(|| {
                     let minutes = values(&args, "--resync-minutes")
                         .first()
@@ -126,6 +126,20 @@ async fn main() -> anyhow::Result<()> {
         _ => anyhow::bail!("usage: findex-agent enroll|sync|scan … (see the crate docs)"),
     }
     Ok(())
+}
+
+/// Every `--transfer-deny <path>`, resolved like the paths it's compared with (links, letter
+/// case on Windows); a folder that doesn't exist yet stays as written.
+fn deny_list(args: &[String]) -> Vec<PathBuf> {
+    values(args, "--transfer-deny")
+        .into_iter()
+        .map(|p| {
+            std::fs::canonicalize(&p).unwrap_or_else(|e| {
+                tracing::warn!(path = %p.display(), error = %e, "transfer-deny folder not found");
+                p
+            })
+        })
+        .collect()
 }
 
 /// Every `--exclude <path>` argument.

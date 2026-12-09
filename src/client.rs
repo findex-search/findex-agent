@@ -284,6 +284,9 @@ struct Root {
     volume_id: u64,
     seq: u64,
     cursor: Vec<u8>,
+    /// The last journal gap, and how long to wait before another full Reconcile after one.
+    last_gap: Option<std::time::Instant>,
+    gap_pause: std::time::Duration,
 }
 
 /// Announces `root`'s Volume (with its disk details) and returns where the Server left off.
@@ -325,6 +328,8 @@ async fn announce(
         volume_id,
         seq: resume.map_or(0, |v| v.last_seq),
         cursor: resume.map(|v| v.cursor.clone()).unwrap_or_default(),
+        last_gap: None,
+        gap_pause: GAP_PAUSE,
     })
 }
 
@@ -385,7 +390,17 @@ pub(crate) async fn sync_root(
     let url = state.server_url()?;
     let mut ids = Vec::with_capacity(roots.len());
     for root in roots {
-        ids.push(source.volume_id(root)?);
+        let id = source.volume_id(root)?;
+        // Two roots on one Volume would share its Batch sequence, and each one's Reconcile
+        // would delete the other's Entries.
+        if let Some(i) = ids.iter().position(|&x| x == id) {
+            anyhow::bail!(
+                "{} and {} are on the same volume; index their common folder instead",
+                roots[i].display(),
+                root.display()
+            );
+        }
+        ids.push(id);
     }
     let (ws, reply) = handshake(state, &url, None).await?;
     let mut conn = Conn::start(ws, serve.clone(), roots.to_vec());
@@ -413,8 +428,6 @@ pub(crate) async fn sync_root(
         let mut tick = tokio::time::interval(interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await;
-        let mut last_gap: Option<std::time::Instant> = None;
-        let mut gap_pause = GAP_PAUSE;
         let mut summary = (std::time::Instant::now(), 0u64);
         let mut last_sync = std::time::Instant::now();
         loop {
@@ -464,19 +477,16 @@ pub(crate) async fn sync_root(
                             r.cursor = next;
                         } else {
                             sent = true;
-                            // Repeated gaps (journal wrapping during heavy churn) must not chain full Scans.
-                            if let Some(at) = last_gap {
-                                let wait = gap_pause.saturating_sub(at.elapsed());
-                                if !wait.is_zero() {
-                                    tracing::warn!(
-                                        wait_secs = wait.as_secs(),
-                                        "journal gap again: waiting before the next full Reconcile"
-                                    );
-                                    tokio::time::sleep(wait).await;
+                            // Repeated gaps (journal wrapping during heavy churn) must not chain full
+                            // Scans. The wait is this root's alone: other roots keep following.
+                            if let Some(at) = r.last_gap {
+                                if at.elapsed() < r.gap_pause {
+                                    continue;
                                 }
-                                gap_pause = (gap_pause * 2).min(GAP_PAUSE_MAX);
+                                r.gap_pause = (r.gap_pause * 2).min(GAP_PAUSE_MAX);
+                                tracing::warn!(root = %r.path.display(), next_wait_secs = r.gap_pause.as_secs(), "journal gap again");
                             }
-                            last_gap = Some(std::time::Instant::now());
+                            r.last_gap = Some(std::time::Instant::now());
                             tracing::warn!(root = %r.path.display(), "journal gap: running a full Reconcile");
                             let (n, next) =
                                 reconcile(&mut conn, &r.path, &mut source, mode, r.volume_id, &mut r.seq).await?;

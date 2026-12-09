@@ -231,7 +231,7 @@ fn denied(path: &Path, deny: &[PathBuf]) -> bool {
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .is_some_and(|e| DENIED_EXTENSIONS.contains(&e.as_str()));
-    names || ext || deny.iter().any(|d| path.starts_with(d))
+    names || ext || deny.iter().any(|d| path.starts_with(plain(d)))
 }
 
 pub(crate) type Refusal = (TransferErrorCode, String);
