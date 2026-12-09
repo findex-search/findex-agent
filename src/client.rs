@@ -545,7 +545,7 @@ pub(crate) async fn enroll_device(state: &State, code: &str) -> anyhow::Result<(
 pub(crate) async fn stay_online(
     state: &State,
     serve: &Serve,
-    root: &Path,
+    roots: &[PathBuf],
     push: Option<&str>,
 ) -> anyhow::Result<()> {
     let url = state.server_url()?;
@@ -559,7 +559,7 @@ pub(crate) async fn stay_online(
         )
         .await?;
     }
-    let mut conn = Conn::start(ws, serve.clone(), vec![root.to_path_buf()]);
+    let mut conn = Conn::start(ws, serve.clone(), roots.to_vec());
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
     tick.tick().await;
     loop {
