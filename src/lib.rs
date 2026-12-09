@@ -93,17 +93,22 @@ pub async fn check_in(state_dir: &Path, push: Option<&str>) -> anyhow::Result<()
 
 /// Keeps this Device connected without syncing (it shows as `online`) until the future is
 /// dropped or a refusal ends it. Used by the Android app while it's on screen. `root` bounds
-/// what Transfers may serve, when `serve` allows any.
+/// what Transfers may serve, when `serve` allows any; `push` reports the wake-up endpoint.
 ///
 /// # Errors
 /// Unreadable state, connection errors, [`Fatal`] refusals.
-pub async fn stay_online(state_dir: &Path, root: &Path, serve: &Serve) -> anyhow::Result<()> {
+pub async fn stay_online(
+    state_dir: &Path,
+    root: &Path,
+    serve: &Serve,
+    push: Option<&str>,
+) -> anyhow::Result<()> {
     let st = state::State::open(state_dir)?;
     let mut serve = serve.clone();
     if let Ok(dir) = std::fs::canonicalize(state_dir) {
         serve.deny.push(dir);
     }
-    client::stay_online(&st, &serve, root).await
+    client::stay_online(&st, &serve, root, push).await
 }
 
 /// Keeps a Watch (or a serving Agent) running for days: reconnects with exponential backoff (5 s up to 10 min, reset
