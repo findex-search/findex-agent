@@ -219,7 +219,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -279,6 +279,7 @@ dependencies = [
  "getrandom 0.4.4",
  "image",
  "prost",
+ "rustix",
  "rustls",
  "tokio",
  "tokio-tungstenite",
@@ -291,9 +292,10 @@ dependencies = [
 [[package]]
 name = "findex-catalog"
 version = "0.0.0"
-source = "git+https://github.com/findex-search/findex-core?tag=v0.8.0#9a117aaf99a967089b6477c77421b4d3407a7202"
+source = "git+https://github.com/findex-search/findex-core?tag=v0.10.0#9fea1d24ac5e79633ad8c02276f28a9ac10de7b7"
 dependencies = [
  "findex-proto",
+ "prost",
  "rusqlite",
  "thiserror",
 ]
@@ -301,7 +303,7 @@ dependencies = [
 [[package]]
 name = "findex-proto"
 version = "0.0.0"
-source = "git+https://github.com/findex-search/findex-core?tag=v0.8.0#9a117aaf99a967089b6477c77421b4d3407a7202"
+source = "git+https://github.com/findex-search/findex-core?tag=v0.10.0#9fea1d24ac5e79633ad8c02276f28a9ac10de7b7"
 dependencies = [
  "prost",
  "prost-build",
@@ -311,7 +313,7 @@ dependencies = [
 [[package]]
 name = "findex-sync"
 version = "0.0.0"
-source = "git+https://github.com/findex-search/findex-core?tag=v0.8.0#9a117aaf99a967089b6477c77421b4d3407a7202"
+source = "git+https://github.com/findex-search/findex-core?tag=v0.10.0#9fea1d24ac5e79633ad8c02276f28a9ac10de7b7"
 dependencies = [
  "ed25519-dalek",
  "findex-catalog",
@@ -997,7 +999,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1168,7 +1170,7 @@ dependencies = [
  "fastrand",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1425,7 +1427,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

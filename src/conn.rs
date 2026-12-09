@@ -22,7 +22,8 @@ pub(crate) const NET_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 
 /// What the writer sends.
 enum Out {
-    Message(AgentMessage),
+    // Boxed: an AgentMessage is large (Volume announcements carry disk details).
+    Message(Box<AgentMessage>),
     Ping,
     Close,
 }
@@ -83,7 +84,7 @@ impl Conn {
             body: Some(body),
             stream: 0,
         };
-        tokio::time::timeout(NET_TIMEOUT, self.control.send(Out::Message(m)))
+        tokio::time::timeout(NET_TIMEOUT, self.control.send(Out::Message(Box::new(m))))
             .await
             .context("sending to the server timed out")?
             .map_err(|_| anyhow::anyhow!("the connection to the server is gone"))
@@ -160,7 +161,7 @@ async fn transfers(
                 body: Some(body),
                 stream,
             };
-            if out.send(Out::Message(m)).await.is_err() {
+            if out.send(Out::Message(Box::new(m))).await.is_err() {
                 return;
             }
         }

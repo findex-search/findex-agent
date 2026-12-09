@@ -5,6 +5,7 @@
 mod client;
 mod conn;
 mod dirinfo;
+mod disk;
 #[cfg(windows)]
 mod ntfs;
 pub mod pipe;

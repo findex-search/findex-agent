@@ -303,6 +303,10 @@ pub(crate) async fn sync_root(
     let mount = std::path::Path::new(shown)
         .parent()
         .map_or_else(|| shown.to_owned(), |p| p.to_string_lossy().into_owned());
+    let (disk, filesystem) = {
+        let root = root.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::disk::info(&root)).await?
+    };
     conn.send(agent_message::Body::VolumeAnnounce(VolumeAnnounce {
         volume_id,
         mount_point: Some(RawName {
@@ -314,6 +318,8 @@ pub(crate) async fn sync_root(
             encoding: NameEncoding::Utf8.into(),
         }],
         volume_path: volume_path(root),
+        filesystem,
+        disk: Some(disk),
         ..VolumeAnnounce::default()
     }))
     .await?;
