@@ -36,15 +36,15 @@ pub(crate) struct Conn {
 }
 
 impl Conn {
-    /// Starts the reader, writer and Transfer tasks on `ws`; Transfers follow `serve` for `root`.
-    pub(crate) fn start(ws: Ws, serve: Serve, root: PathBuf) -> Self {
+    /// Starts the reader, writer and Transfer tasks on `ws`; Transfers follow `serve` inside `roots`.
+    pub(crate) fn start(ws: Ws, serve: Serve, roots: Vec<PathBuf>) -> Self {
         let (sink, mut stream) = ws.split();
         let (control, control_rx) = mpsc::channel::<Out>(16);
         let (data, data_rx) = mpsc::channel::<Out>(4);
         let (inbox_tx, inbox) = mpsc::channel::<server_message::Body>(16);
         let (transfer_tx, transfer_rx) = mpsc::channel::<server_message::Body>(16);
         let writer = tokio::spawn(write(sink, control_rx, data_rx));
-        tokio::spawn(transfers(transfer_rx, data, serve, root));
+        tokio::spawn(transfers(transfer_rx, data, serve, roots));
         tokio::spawn(async move {
             while let Some(Ok(frame)) = stream.next().await {
                 let Message::Binary(b) = frame else {
@@ -142,17 +142,17 @@ async fn transfers(
     mut rx: mpsc::Receiver<server_message::Body>,
     out: mpsc::Sender<Out>,
     serve: Serve,
-    root: PathBuf,
+    roots: Vec<PathBuf>,
 ) {
     // No `select!` here: a chunk read must never be cancelled half-way (it holds the File).
     let mut t = Transfers::default();
     loop {
         let reply = match rx.try_recv() {
-            Ok(body) => t.handle(body, &serve, &root).await,
+            Ok(body) => t.handle(body, &serve, &roots).await,
             Err(mpsc::error::TryRecvError::Disconnected) => return,
             Err(mpsc::error::TryRecvError::Empty) if t.ready() => t.pump().await,
             Err(mpsc::error::TryRecvError::Empty) => match rx.recv().await {
-                Some(body) => t.handle(body, &serve, &root).await,
+                Some(body) => t.handle(body, &serve, &roots).await,
                 None => return,
             },
         };

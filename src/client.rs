@@ -1,7 +1,7 @@
 //! One sync run: connect, verify the Server, Hello, announce the Volume, then send a full Scan as
 //! a Reconcile in acknowledged Batches.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use findex_proto::v1::{
@@ -278,25 +278,21 @@ async fn changes_since(
     tokio::task::spawn_blocking(move || scan::read_changes(&root, &cursor)).await?
 }
 
-/// Syncs `root`: catches up from the Server's Cursor when the Change Source can (NTFS journal),
-/// otherwise runs a full Reconcile. With `watch`, keeps following the journal afterwards; with
-/// `serve.resync`, stays connected and reconciles that often. While connected it serves
-/// Transfers as `serve` allows.
-///
-/// # Errors
-/// Connection, handshake, Scan or protocol errors.
-pub(crate) async fn sync_root(
-    state: &State,
+/// One Index Root's place in a session: its Volume and how far the Server has it.
+struct Root {
+    path: PathBuf,
+    volume_id: u64,
+    seq: u64,
+    cursor: Vec<u8>,
+}
+
+/// Announces `root`'s Volume (with its disk details) and returns where the Server left off.
+async fn announce(
+    conn: &Conn,
+    reply: &HelloReply,
     root: &Path,
-    mut source: Source,
-    mode: Mode,
-    watch: bool,
-    serve: &Serve,
-) -> anyhow::Result<u64> {
-    let url = state.server_url()?;
-    let volume_id = source.volume_id(root)?;
-    let (ws, reply) = handshake(state, &url, None).await?;
-    let mut conn = Conn::start(ws, serve.clone(), root.to_path_buf());
+    volume_id: u64,
+) -> anyhow::Result<Root> {
     // Windows canonical paths carry a `\\?\` prefix; users never see it, so neither should paths.
     let shown = root.to_string_lossy();
     let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown);
@@ -324,8 +320,79 @@ pub(crate) async fn sync_root(
     }))
     .await?;
     let resume = reply.volumes.iter().find(|v| v.volume_id == volume_id);
-    let mut seq = resume.map_or(0, |v| v.last_seq);
-    let mut cursor = resume.map(|v| v.cursor.clone()).unwrap_or_default();
+    Ok(Root {
+        path: root.to_path_buf(),
+        volume_id,
+        seq: resume.map_or(0, |v| v.last_seq),
+        cursor: resume.map(|v| v.cursor.clone()).unwrap_or_default(),
+    })
+}
+
+/// Brings one Index Root up to date: from the Server's Cursor when the Change Source can (NTFS
+/// journal), otherwise with a full Reconcile. Returns the Entries sent.
+async fn catch_up(
+    conn: &mut Conn,
+    r: &mut Root,
+    source: &mut Source,
+    mode: Mode,
+) -> anyhow::Result<u64> {
+    let started = std::time::Instant::now();
+    let journal = if source.is_local() {
+        changes_since(&r.path, r.cursor.clone()).await?
+    } else {
+        None
+    };
+    Ok(match journal {
+        Some((changes, next)) if !r.cursor.is_empty() => {
+            tracing::info!(
+                root = %r.path.display(),
+                changes = changes.len(),
+                read_secs = started.elapsed().as_secs(),
+                "resumed from the server's cursor"
+            );
+            let n = changes.len() as u64;
+            send_changes(conn, r.volume_id, &mut r.seq, changes, next.clone()).await?;
+            r.cursor = next;
+            n
+        }
+        _ => {
+            let (n, next) = reconcile(conn, &r.path, source, mode, r.volume_id, &mut r.seq).await?;
+            r.cursor = next;
+            n
+        }
+    })
+}
+
+/// Syncs every Index Root in `roots` over one session (one Volume each). With `watch`, keeps
+/// following each journal afterwards; with `serve.resync`, stays connected and reconciles them
+/// all that often. While connected it serves Transfers inside the roots as `serve` allows.
+///
+/// # Errors
+/// Connection, handshake, Scan or protocol errors; a piped `source` with more than one root.
+pub(crate) async fn sync_root(
+    state: &State,
+    roots: &[PathBuf],
+    mut source: Source,
+    mode: Mode,
+    watch: bool,
+    serve: &Serve,
+) -> anyhow::Result<u64> {
+    anyhow::ensure!(!roots.is_empty(), "no index root");
+    anyhow::ensure!(
+        source.is_local() || roots.len() == 1,
+        "a piped scan covers one index root"
+    );
+    let url = state.server_url()?;
+    let mut ids = Vec::with_capacity(roots.len());
+    for root in roots {
+        ids.push(source.volume_id(root)?);
+    }
+    let (ws, reply) = handshake(state, &url, None).await?;
+    let mut conn = Conn::start(ws, serve.clone(), roots.to_vec());
+    let mut vols = Vec::with_capacity(roots.len());
+    for (root, id) in roots.iter().zip(ids) {
+        vols.push(announce(&conn, &reply, root, id).await?);
+    }
 
     let control = serve.control.clone();
     let phase = |p: crate::control::Phase| {
@@ -334,31 +401,10 @@ pub(crate) async fn sync_root(
         }
     };
     phase(crate::control::Phase::Syncing);
-    let started = std::time::Instant::now();
-    let journal = if source.is_local() {
-        changes_since(root, cursor.clone()).await?
-    } else {
-        None
-    };
-    let mut synced = match journal {
-        Some((changes, next)) if !cursor.is_empty() => {
-            tracing::info!(
-                changes = changes.len(),
-                read_secs = started.elapsed().as_secs(),
-                "resumed from the server's cursor"
-            );
-            let n = changes.len() as u64;
-            send_changes(&mut conn, volume_id, &mut seq, changes, next.clone()).await?;
-            cursor = next;
-            n
-        }
-        _ => {
-            let (n, next) =
-                reconcile(&mut conn, root, &mut source, mode, volume_id, &mut seq).await?;
-            cursor = next;
-            n
-        }
-    };
+    let mut synced = 0;
+    for r in &mut vols {
+        synced += catch_up(&mut conn, r, &mut source, mode).await?;
+    }
 
     phase(crate::control::Phase::Idle);
     if watch || serve.resync.is_some() {
@@ -384,11 +430,14 @@ pub(crate) async fn sync_root(
                     if !watch {
                         if serve.resync.is_some_and(|every| last_sync.elapsed() >= every) {
                             phase(crate::control::Phase::Syncing);
-                            let (n, _) = reconcile(&mut conn, root, &mut source, mode, volume_id, &mut seq).await?;
+                            synced = 0;
+                            for r in &mut vols {
+                                let (n, _) = reconcile(&mut conn, &r.path, &mut source, mode, r.volume_id, &mut r.seq).await?;
+                                tracing::info!(root = %r.path.display(), entries = n, "reconciled");
+                                synced += n;
+                            }
                             phase(crate::control::Phase::Idle);
-                            synced = n;
                             last_sync = std::time::Instant::now();
-                            tracing::info!(entries = n, "reconciled");
                         } else {
                             conn.ping().await?;
                         }
@@ -402,36 +451,42 @@ pub(crate) async fn sync_root(
                         );
                         summary = (std::time::Instant::now(), 0);
                     }
-                    if let Some((changes, next)) = changes_since(root, cursor.clone()).await? {
-                        if changes.is_empty() {
-                            conn.ping().await?;
-                        } else {
-                            synced += changes.len() as u64;
-                            summary.1 += changes.len() as u64;
-                            tracing::debug!(changes = changes.len(), total = synced, "journal changes");
-                            send_changes(&mut conn, volume_id, &mut seq, changes, next.clone()).await?;
-                        }
-                        cursor = next;
-                    } else {
-                        // Repeated gaps (journal wrapping during heavy churn) must not chain full Scans.
-                        if let Some(at) = last_gap {
-                            let wait = gap_pause.saturating_sub(at.elapsed());
-                            if !wait.is_zero() {
-                                tracing::warn!(
-                                    wait_secs = wait.as_secs(),
-                                    "journal gap again: waiting before the next full Reconcile"
-                                );
-                                tokio::time::sleep(wait).await;
+                    let mut sent = false;
+                    for r in &mut vols {
+                        if let Some((changes, next)) = changes_since(&r.path, r.cursor.clone()).await? {
+                            if !changes.is_empty() {
+                                sent = true;
+                                synced += changes.len() as u64;
+                                summary.1 += changes.len() as u64;
+                                tracing::debug!(changes = changes.len(), total = synced, "journal changes");
+                                send_changes(&mut conn, r.volume_id, &mut r.seq, changes, next.clone()).await?;
                             }
-                            gap_pause = (gap_pause * 2).min(GAP_PAUSE_MAX);
+                            r.cursor = next;
+                        } else {
+                            sent = true;
+                            // Repeated gaps (journal wrapping during heavy churn) must not chain full Scans.
+                            if let Some(at) = last_gap {
+                                let wait = gap_pause.saturating_sub(at.elapsed());
+                                if !wait.is_zero() {
+                                    tracing::warn!(
+                                        wait_secs = wait.as_secs(),
+                                        "journal gap again: waiting before the next full Reconcile"
+                                    );
+                                    tokio::time::sleep(wait).await;
+                                }
+                                gap_pause = (gap_pause * 2).min(GAP_PAUSE_MAX);
+                            }
+                            last_gap = Some(std::time::Instant::now());
+                            tracing::warn!(root = %r.path.display(), "journal gap: running a full Reconcile");
+                            let (n, next) =
+                                reconcile(&mut conn, &r.path, &mut source, mode, r.volume_id, &mut r.seq).await?;
+                            synced += n;
+                            tracing::info!(entries = n, total = synced, "reconciled after a gap");
+                            r.cursor = next;
                         }
-                        last_gap = Some(std::time::Instant::now());
-                        tracing::warn!("journal gap: running a full Reconcile");
-                        let (n, next) =
-                            reconcile(&mut conn, root, &mut source, mode, volume_id, &mut seq).await?;
-                        synced += n;
-                        tracing::info!(entries = n, total = synced, "reconciled after a gap");
-                        cursor = next;
+                    }
+                    if !sent {
+                        conn.ping().await?;
                     }
                 }
             }
@@ -494,7 +549,7 @@ pub(crate) async fn stay_online(
         )
         .await?;
     }
-    let mut conn = Conn::start(ws, serve.clone(), root.to_path_buf());
+    let mut conn = Conn::start(ws, serve.clone(), vec![root.to_path_buf()]);
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
     tick.tick().await;
     loop {

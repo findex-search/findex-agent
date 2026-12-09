@@ -3,7 +3,7 @@
 //! Usage:
 //! - `findex-agent enroll <state-dir> <code>`: register this Device with the one-time code from
 //!   `findex-server enroll` (pins the Server Identity Key and URL; creates the Device Credential).
-//! - `findex-agent sync <state-dir> <index-root> [--active] [--watch]`: sync the Index Root (catch
+//! - `findex-agent sync <state-dir> <index-root>… [--active] [--watch]`: sync the Index Roots (catch
 //!   up from the Server's Cursor where the Change Source allows, else a full Reconcile); `--watch`
 //!   keeps following changes (NTFS journal). Quiet Mode unless `--active`. `--exclude <path>`
 //!   (repeatable, Unix) skips a subtree. `--serve [--resync-minutes <n>]` stays connected after
@@ -49,7 +49,12 @@ async fn main() -> anyhow::Result<()> {
                 Mode::Quiet
             };
             // Absolute, so the announced Mount Point and display paths are unambiguous.
-            let root = std::fs::canonicalize(arg(2, "<index-root>")?).context("index root")?;
+            // Every path after the state folder, up to the first flag, is an Index Root.
+            let mut roots = Vec::new();
+            for r in args.iter().skip(2).take_while(|a| !a.starts_with("--")) {
+                roots.push(std::fs::canonicalize(r).with_context(|| format!("index root {r}"))?);
+            }
+            anyhow::ensure!(!roots.is_empty(), "missing <index-root>");
             let t = std::time::Instant::now();
             let watch = args.iter().any(|a| a == "--watch");
             let source = findex_agent::Source::Local {
@@ -84,10 +89,14 @@ async fn main() -> anyhow::Result<()> {
                     }
                 });
             }
-            let n = findex_agent::sync(&dir, &root, source, mode, watch, &serve).await?;
+            let n = findex_agent::sync(&dir, &roots, source, mode, watch, &serve).await?;
             println!(
                 "synced {n} entries from {} in {:.1}s ({mode:?} Mode)",
-                root.display(),
+                roots
+                    .iter()
+                    .map(|r| r.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 t.elapsed().as_secs_f64()
             );
         }

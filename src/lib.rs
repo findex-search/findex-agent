@@ -48,7 +48,7 @@ pub async fn enroll(state_dir: &Path, code: &str) -> anyhow::Result<()> {
     client::enroll_device(&st, code).await
 }
 
-/// Syncs `root` once (catch-up from the Server's Cursor where possible, else a full Reconcile)
+/// Syncs every Index Root in `roots` (one session, one Volume each) once (catch-up from the Server's Cursor where possible, else a full Reconcile)
 /// and returns the Entry count; with `watch`, keeps following changes and reconnects until a
 /// [`Fatal`] refusal. `source` says who walks `root`: this process, or a helper through a pipe
 /// (one-shot only). `serve` keeps a one-shot sync connected afterwards (with `resync`) and says
@@ -58,7 +58,7 @@ pub async fn enroll(state_dir: &Path, code: &str) -> anyhow::Result<()> {
 /// Unreadable state or root, network failures (one-shot only), and [`Fatal`] refusals.
 pub async fn sync(
     state_dir: &Path,
-    root: &Path,
+    roots: &[std::path::PathBuf],
     source: Source,
     mode: Mode,
     watch: bool,
@@ -74,10 +74,10 @@ pub async fn sync(
     let stay = watch || serve.resync.is_some();
     match (stay, source) {
         (true, Source::Local { excludes }) => {
-            stay_connected(&st, root, &excludes, mode, watch, serve).await
+            stay_connected(&st, roots, &excludes, mode, watch, serve).await
         }
         (true, Source::Piped(..)) => anyhow::bail!("a piped scan can't stay connected"),
-        (false, source) => client::sync_root(&st, root, source, mode, false, serve).await,
+        (false, source) => client::sync_root(&st, roots, source, mode, false, serve).await,
     }
 }
 
@@ -116,7 +116,7 @@ pub async fn stay_online(
 /// on refusals retrying can't fix ([`client::Fatal`]).
 async fn stay_connected(
     st: &state::State,
-    root: &Path,
+    roots: &[std::path::PathBuf],
     excludes: &[std::path::PathBuf],
     mode: Mode,
     watch: bool,
@@ -146,7 +146,7 @@ async fn stay_connected(
         let started = std::time::Instant::now();
         let session = client::sync_root(
             st,
-            root,
+            roots,
             Source::Local {
                 excludes: excludes.to_vec(),
             },

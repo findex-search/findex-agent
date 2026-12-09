@@ -233,6 +233,12 @@ mod unix {
         {
             dev = parent.to_path_buf();
         }
+        // An Unraid array disk (`md1p1`) is a virtual device over one physical disk.
+        if let Some(name) = dev.file_name().map(|n| n.to_string_lossy().into_owned())
+            && let Some(member) = super::unraid_member(&name, &read("/proc/mdstat"))
+        {
+            dev = PathBuf::from(format!("/sys/block/{member}"));
+        }
         let device = dev.join("device");
         d.model = read(device.join("model"));
         if d.model.is_empty() {
@@ -287,6 +293,21 @@ mod unix {
     }
 }
 
+/// The physical disk under an Unraid array device (`md1p1` → `sde`), from `/proc/mdstat`'s
+/// `diskName.N=md1p1` and `rdevName.N=sde` lines.
+#[cfg(unix)]
+pub(crate) fn unraid_member(device: &str, mdstat: &str) -> Option<String> {
+    let slot = mdstat.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        (v == device).then(|| k.strip_prefix("diskName."))?
+    })?;
+    mdstat
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("rdevName.{slot}=")))
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned)
+}
+
 // The parsers and `info` on a real folder are Unix-only; Windows has no tests here yet.
 #[cfg(all(test, unix))]
 mod tests {
@@ -336,5 +357,13 @@ mod tests {
     fn info_of_temp_dir_has_capacity() {
         let (d, _) = info(&std::env::temp_dir());
         assert!(d.total_bytes > 0 && d.free_bytes <= d.total_bytes, "{d:?}");
+    }
+
+    #[test]
+    fn unraid_array_disk_maps_to_its_member() {
+        let mdstat = "diskName.0=\nrdevName.0=sdm\ndiskName.1=md1p1\nrdevName.1=sde\ndiskName.2=md2p1\nrdevName.2=\n";
+        assert_eq!(unraid_member("md1p1", mdstat).as_deref(), Some("sde"));
+        assert_eq!(unraid_member("md2p1", mdstat), None, "missing disk");
+        assert_eq!(unraid_member("sda", mdstat), None);
     }
 }

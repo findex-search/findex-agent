@@ -83,7 +83,7 @@ impl Transfers {
         &mut self,
         body: server_message::Body,
         serve: &Serve,
-        root: &Path,
+        roots: &[PathBuf],
     ) -> Option<Reply> {
         match body {
             server_message::Body::TransferRequest(r) => {
@@ -98,7 +98,7 @@ impl Transfers {
                 if self.active.len() >= MAX_ACTIVE {
                     return Some(error(id, TransferErrorCode::Busy, "too many transfers"));
                 }
-                let (root, deny) = (root.to_path_buf(), serve.deny.clone());
+                let (root, deny) = (root_for(roots, &r.path_hint), serve.deny.clone());
                 let opened = tokio::task::spawn_blocking(move || open(&r, &root, &deny)).await;
                 match opened {
                     Ok(Ok(active)) => {
@@ -115,7 +115,7 @@ impl Transfers {
             }
             server_message::Body::ThumbnailRequest(r) => {
                 let id = r.request_id;
-                let (root, deny) = (root.to_path_buf(), serve.deny.clone());
+                let (root, deny) = (root_for(roots, &r.path_hint), serve.deny.clone());
                 let made = if !serve.thumbnails {
                     Err(crate::thumbs::NoThumbnail::Never(
                         "thumbnails are off on this Device".into(),
@@ -246,6 +246,19 @@ pub(crate) struct Wanted<'a> {
     pub(crate) local_id: u64,
     pub(crate) expected_size: Option<u64>,
     pub(crate) expected_date_modified_ns: Option<i64>,
+}
+
+/// The Index Root a requested path lies in (the longest match), so `open_checked` checks against
+/// it; with none, the first, which then refuses the path as outside the Index Root.
+fn root_for(roots: &[PathBuf], hint: &str) -> PathBuf {
+    let hint = Path::new(hint);
+    roots
+        .iter()
+        .filter(|r| hint.starts_with(plain(r)) || hint.starts_with(r))
+        .max_by_key(|r| r.as_os_str().len())
+        .or_else(|| roots.first())
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Opens the File a request names after the checks in transfers.md ("Safe open on the Agent"):
@@ -439,7 +452,11 @@ mod tests {
         };
         let mut t = Transfers::default();
         let req = server_message::Body::TransferRequest(request(&file, ino));
-        assert!(t.handle(req, &serve, &dir).await.is_none());
+        assert!(
+            t.handle(req, &serve, std::slice::from_ref(&dir))
+                .await
+                .is_none()
+        );
         assert!(!t.ready(), "nothing before a window");
         let window = |credit| {
             server_message::Body::TransferWindow(findex_proto::v1::TransferWindow {
@@ -447,18 +464,33 @@ mod tests {
                 credit,
             })
         };
-        t.handle(window(4), &serve, &dir).await;
+        t.handle(window(4), &serve, std::slice::from_ref(&dir))
+            .await;
         let Some((_, agent_message::Body::TransferData(d))) = t.pump().await else {
             panic!("expected data");
         };
         assert_eq!((d.offset, d.data.len(), d.last), (0, 4, false));
         assert!(!t.ready());
-        t.handle(window(100), &serve, &dir).await;
+        t.handle(window(100), &serve, std::slice::from_ref(&dir))
+            .await;
         let Some((_, agent_message::Body::TransferData(d))) = t.pump().await else {
             panic!("expected data");
         };
         assert_eq!((d.offset, d.data.len(), d.last), (4, 6, true));
         assert!(!t.ready());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn picks_the_index_root_a_path_is_in() {
+        let roots = [PathBuf::from("/mnt/disk1"), PathBuf::from("/mnt/disk10")];
+        assert_eq!(root_for(&roots, "/mnt/disk10/a"), roots[1]);
+        assert_eq!(root_for(&roots, "/mnt/disk1/a"), roots[0]);
+        assert_eq!(
+            root_for(&roots, "/etc/passwd"),
+            roots[0],
+            "falls back, then refused"
+        );
+        assert_eq!(root_for(&[], "/x"), PathBuf::new());
     }
 }
