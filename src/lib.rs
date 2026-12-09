@@ -12,6 +12,7 @@ mod scan;
 mod serve;
 mod source;
 mod state;
+mod thumbs;
 mod usn;
 
 use std::path::Path;

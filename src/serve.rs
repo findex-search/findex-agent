@@ -16,6 +16,8 @@ use findex_proto::v1::{
 pub struct Serve {
     /// Local Policy: serve File content to the Server (off by default).
     pub transfers: bool,
+    /// Local Policy: make Live Thumbnails of images for the Server (off by default).
+    pub thumbnails: bool,
     /// Never serve these subtrees, in addition to the built-in deny list.
     pub deny: Vec<PathBuf>,
     /// Stay connected after the sync and run a full Reconcile this often (for Change Sources
@@ -55,6 +57,7 @@ struct Active {
 #[derive(Default)]
 pub(crate) struct Transfers {
     active: HashMap<u64, Active>,
+    thumbs: crate::thumbs::RateLimit,
 }
 
 /// What the Agent sends back for one Server message.
@@ -102,6 +105,23 @@ impl Transfers {
                     }
                     Err(e) => Some(error(id, TransferErrorCode::Io, &e.to_string())),
                 }
+            }
+            server_message::Body::ThumbnailRequest(r) => {
+                let id = r.request_id;
+                let (root, deny) = (root.to_path_buf(), serve.deny.clone());
+                let made = if !serve.thumbnails {
+                    Err(crate::thumbs::NoThumbnail::Never(
+                        "thumbnails are off on this Device".into(),
+                    ))
+                } else if !self.thumbs.allow(std::time::Instant::now()) {
+                    Err(crate::thumbs::NoThumbnail::Later)
+                } else {
+                    tokio::task::spawn_blocking(move || crate::thumbs::make(&r, &root, &deny))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                        .map_err(crate::thumbs::NoThumbnail::from)
+                };
+                Some((id, crate::thumbs::upload(id, made)))
             }
             server_message::Body::TransferWindow(w) => {
                 if let Some(a) = self.active.get_mut(&w.transfer_id) {
@@ -207,13 +227,30 @@ fn denied(path: &Path, deny: &[PathBuf]) -> bool {
     names || ext || deny.iter().any(|d| path.starts_with(d))
 }
 
-type Refusal = (TransferErrorCode, String);
+pub(crate) type Refusal = (TransferErrorCode, String);
 
-/// Opens the requested File after the checks in transfers.md ("Safe open on the Agent").
-fn open(r: &TransferRequest, root: &Path, deny: &[PathBuf]) -> Result<Active, Refusal> {
+/// Which File a request names: the Catalog's path (a hint) and the version it knows.
+pub(crate) struct Wanted<'a> {
+    pub(crate) path_hint: &'a str,
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "Windows doesn't check the file id yet")
+    )]
+    pub(crate) local_id: u64,
+    pub(crate) expected_size: Option<u64>,
+    pub(crate) expected_date_modified_ns: Option<i64>,
+}
+
+/// Opens the File a request names after the checks in transfers.md ("Safe open on the Agent"):
+/// inside the Index Root, not through a link, not denied, and still the indexed File.
+pub(crate) fn open_checked(
+    w: &Wanted<'_>,
+    root: &Path,
+    deny: &[PathBuf],
+) -> Result<std::fs::File, Refusal> {
     let not_found = |e: std::io::Error| (TransferErrorCode::NotFound, e.to_string());
-    let hint = Path::new(&r.path_hint);
-    if r.path_hint.is_empty() || !hint.is_absolute() {
+    let hint = Path::new(w.path_hint);
+    if w.path_hint.is_empty() || !hint.is_absolute() {
         return Err((TransferErrorCode::NotFound, "no path".into()));
     }
     let meta = std::fs::symlink_metadata(hint).map_err(not_found)?;
@@ -240,14 +277,29 @@ fn open(r: &TransferRequest, root: &Path, deny: &[PathBuf]) -> Result<Active, Re
     let opened = file
         .metadata()
         .map_err(|e| (TransferErrorCode::Io, e.to_string()))?;
-    check_identity(r, &opened)?;
-    let len = opened.len();
-    if r.expected_size.is_some_and(|s| s != len) {
+    check_identity(w, &opened)?;
+    if w.expected_size.is_some_and(|s| s != opened.len()) {
         return Err((
             TransferErrorCode::Changed,
             "size changed since indexing".into(),
         ));
     }
+    Ok(file)
+}
+
+/// Opens the File of a Transfer and positions it at the requested offset.
+fn open(r: &TransferRequest, root: &Path, deny: &[PathBuf]) -> Result<Active, Refusal> {
+    let w = Wanted {
+        path_hint: &r.path_hint,
+        local_id: r.local_id,
+        expected_size: r.expected_size,
+        expected_date_modified_ns: r.expected_date_modified_ns,
+    };
+    let mut file = open_checked(&w, root, deny)?;
+    let len = file
+        .metadata()
+        .map_err(|e| (TransferErrorCode::Io, e.to_string()))?
+        .len();
     if r.offset > len {
         return Err((TransferErrorCode::NotFound, "offset past the end".into()));
     }
@@ -257,7 +309,6 @@ fn open(r: &TransferRequest, root: &Path, deny: &[PathBuf]) -> Result<Active, Re
     } else {
         r.length.min(available)
     };
-    let mut file = file;
     file.seek(SeekFrom::Start(r.offset))
         .map_err(|e| (TransferErrorCode::Io, e.to_string()))?;
     Ok(Active {
@@ -270,7 +321,7 @@ fn open(r: &TransferRequest, root: &Path, deny: &[PathBuf]) -> Result<Active, Re
 
 /// The File must be the one indexed: same inode and modification time.
 #[cfg(unix)]
-fn check_identity(r: &TransferRequest, meta: &std::fs::Metadata) -> Result<(), Refusal> {
+fn check_identity(r: &Wanted<'_>, meta: &std::fs::Metadata) -> Result<(), Refusal> {
     use std::os::unix::fs::MetadataExt as _;
     if meta.ino() != r.local_id {
         return Err((
@@ -288,11 +339,20 @@ fn check_identity(r: &TransferRequest, meta: &std::fs::Metadata) -> Result<(), R
     Ok(())
 }
 
-/// Windows: the NTFS file id isn't exposed by std, so only size and path are checked here
-/// [verify: open by id through `OpenFileById` instead].
+/// Windows: the modification time must match. The NTFS file id isn't checked yet
+/// [verify: open by id through `OpenFileById` instead of the path].
 #[cfg(not(unix))]
-#[expect(clippy::unnecessary_wraps, reason = "same signature as the Unix check")]
-fn check_identity(_: &TransferRequest, _: &std::fs::Metadata) -> Result<(), Refusal> {
+fn check_identity(w: &Wanted<'_>, meta: &std::fs::Metadata) -> Result<(), Refusal> {
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_nanos()).ok());
+    if w.expected_date_modified_ns
+        .is_some_and(|t| Some(t) != mtime_ns)
+    {
+        return Err((TransferErrorCode::Changed, "modified since indexing".into()));
+    }
     Ok(())
 }
 

@@ -13,10 +13,12 @@ workspace = true
 [dependencies]
 anyhow = "1.0.105"
 ed25519-dalek = "3.0.0"
-findex-proto = { git = "https://github.com/findex-search/findex-core", tag = "v0.6.0" }
-findex-sync = { git = "https://github.com/findex-search/findex-core", tag = "v0.6.0" }
+findex-proto = { git = "https://github.com/findex-search/findex-core", tag = "v0.8.0" }
+findex-sync = { git = "https://github.com/findex-search/findex-core", tag = "v0.8.0" }
 futures-util = "0.3.34"
 getrandom = "0.4.4"
+# Live Thumbnails: memory-safe decoders only (no C codecs).
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 prost = "0.14.6"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }

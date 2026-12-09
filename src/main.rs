@@ -8,7 +8,8 @@
 //!   keeps following changes (NTFS journal). Quiet Mode unless `--active`. `--exclude <path>`
 //!   (repeatable, Unix) skips a subtree. `--serve [--resync-minutes <n>]` stays connected after
 //!   the sync and reconciles every n minutes (default 60). `--allow-transfers` lets the Server
-//!   fetch File content (opening Results) while connected; `--transfer-deny <path>` (repeatable)
+//!   fetch File content (opening Results) while connected, `--allow-thumbnails` lets it ask for
+//!   Live Thumbnails of images; `--transfer-deny <path>` (repeatable)
 //!   never serves a subtree. Keys and credential files are never served.
 //! - `findex-agent scan <index-root> [--active] [--exclude <path>]…`: write the walk to stdout
 //!   in the pipe format (`findex_agent::pipe`), for a sync run in another process.
@@ -54,6 +55,7 @@ async fn main() -> anyhow::Result<()> {
             };
             let serve = findex_agent::Serve {
                 transfers: args.iter().any(|a| a == "--allow-transfers"),
+                thumbnails: args.iter().any(|a| a == "--allow-thumbnails"),
                 deny: values(&args, "--transfer-deny"),
                 resync: args.iter().any(|a| a == "--serve").then(|| {
                     let minutes = values(&args, "--resync-minutes")

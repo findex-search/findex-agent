@@ -60,6 +60,7 @@ impl Conn {
                 };
                 let to = match body {
                     server_message::Body::TransferRequest(_)
+                    | server_message::Body::ThumbnailRequest(_)
                     | server_message::Body::TransferWindow(_)
                     | server_message::Body::TransferCancel(_) => &transfer_tx,
                     _ => &inbox_tx,
