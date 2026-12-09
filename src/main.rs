@@ -11,6 +11,9 @@
 //!   fetch File content (opening Results) while connected, `--allow-thumbnails` lets it ask for
 //!   Live Thumbnails of images; `--transfer-deny <path>` (repeatable)
 //!   never serves a subtree. Keys and credential files are never served.
+//! - `--battery-pause [--battery-grace-minutes <n>]` and `--battery-min <percent>` on `sync`
+//!   (laptops): hold background syncing while on battery (after n minutes, default 5) or once
+//!   the battery is below the level; it resumes on the charger.
 //! - `--control [name]` on `sync`: serve the UI's control channel (pause, resume, sync now,
 //!   status); `findex-agent control <status|pause|resume|sync-now> [name]` talks to it.
 //! - `findex-agent scan <index-root> [--active] [--exclude <path>]…`: write the walk to stdout
@@ -77,10 +80,7 @@ async fn main() -> anyhow::Result<()> {
                 thumbnails: args.iter().any(|a| a == "--allow-thumbnails"),
                 deny: deny_list(&args),
                 resync: args.iter().any(|a| a == "--serve").then(|| {
-                    let minutes = values(&args, "--resync-minutes")
-                        .first()
-                        .and_then(|m| m.to_str()?.parse::<u64>().ok())
-                        .unwrap_or(60);
+                    let minutes = number(&args, "--resync-minutes").unwrap_or(60);
                     std::time::Duration::from_secs(minutes.max(1) * 60)
                 }),
                 control: None,
@@ -100,6 +100,23 @@ async fn main() -> anyhow::Result<()> {
                         tracing::error!(error = format!("{e:#}"), "control channel failed");
                     }
                 });
+            }
+            // Battery rules (laptops): hold background syncing on battery.
+            let rules = findex_agent::power::Rules {
+                only_charging: args.iter().any(|a| a == "--battery-pause"),
+                min_level: number(&args, "--battery-min").and_then(|n| u8::try_from(n).ok()),
+                grace: std::time::Duration::from_secs(
+                    number(&args, "--battery-grace-minutes").unwrap_or(5) * 60,
+                ),
+            };
+            if rules.any() {
+                let control = serve
+                    .control
+                    .get_or_insert_with(|| std::sync::Arc::new(findex_agent::Control::default()));
+                tokio::spawn(findex_agent::power::watch(
+                    rules,
+                    std::sync::Arc::clone(control),
+                ));
             }
             let n = findex_agent::sync(&dir, &roots, source, mode, watch, &serve).await?;
             println!(
@@ -160,6 +177,11 @@ fn excludes(args: &[String]) -> Vec<PathBuf> {
 }
 
 /// The value after every occurrence of `flag`.
+/// The first `flag <n>` as a number.
+fn number(args: &[String], flag: &str) -> Option<u64> {
+    values(args, flag).first()?.to_str()?.parse().ok()
+}
+
 fn values(args: &[String], flag: &str) -> Vec<PathBuf> {
     args.windows(2)
         .filter(|w| w[0] == flag)

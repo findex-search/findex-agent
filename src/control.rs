@@ -44,6 +44,8 @@ pub struct Control {
     transfers: AtomicUsize,
     phase: Mutex<(Phase, String)>,
     server: Mutex<String>,
+    /// Why the battery rules hold background syncing (`crate::power`), if they do.
+    held: Mutex<Option<String>>,
     /// Wakes the loop: pause, resume or "sync now".
     wake: Notify,
 }
@@ -56,6 +58,7 @@ impl Default for Control {
             transfers: AtomicUsize::new(0),
             phase: Mutex::new((Phase::Connecting, String::new())),
             server: Mutex::new(String::new()),
+            held: Mutex::new(None),
             wake: Notify::new(),
         }
     }
@@ -82,6 +85,20 @@ impl Control {
     #[must_use]
     pub fn paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Why the battery rules hold syncing, if they do.
+    #[must_use]
+    pub fn held(&self) -> Option<String> {
+        self.held.lock().ok().and_then(|h| h.clone())
+    }
+
+    /// Holds (Some) or releases (None) background syncing for the battery rules.
+    pub fn set_held(&self, why: Option<String>) {
+        if let Ok(mut h) = self.held.lock() {
+            *h = why;
+        }
+        self.wake.notify_waiters();
     }
 
     /// True while a sync or a Transfer is running (the UI holds off shutdown then).
@@ -140,9 +157,10 @@ impl Control {
     pub fn status_line(&self) -> String {
         let (phase, detail) = self.phase();
         format!(
-            "phase={} paused={} busy={} transfers={} server={} detail={}",
+            "phase={} paused={} held={} busy={} transfers={} server={} detail={}",
             phase.as_str(),
             self.paused(),
+            self.held().is_some(),
             self.busy(),
             self.transfers(),
             self.server(),
@@ -185,5 +203,7 @@ mod tests {
         c.set_transfers(1);
         assert!(c.busy());
         assert!(c.command("format c:").starts_with("error"));
+        c.set_held(Some("on battery".into()));
+        assert!(c.command("status").contains("held=true"));
     }
 }

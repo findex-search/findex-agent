@@ -11,6 +11,7 @@ pub mod ipc;
 #[cfg(windows)]
 mod ntfs;
 pub mod pipe;
+pub mod power;
 mod scan;
 mod serve;
 mod smart;
@@ -133,8 +134,14 @@ async fn stay_connected(
     loop {
         // Paused by the UI: stay disconnected until it resumes.
         if let Some(c) = &control {
-            while c.paused() {
-                c.set(Phase::Paused, "");
+            loop {
+                if c.paused() {
+                    c.set(Phase::Paused, "");
+                } else if let Some(why) = c.held() {
+                    c.set(Phase::Paused, why);
+                } else {
+                    break;
+                }
                 c.changed().await;
             }
             c.set(Phase::Connecting, "");
