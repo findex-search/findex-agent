@@ -155,11 +155,16 @@ mod unix {
         let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
         let mounts = parse_mountinfo(&read("/proc/self/mountinfo"));
         // The mount whose device matches, deepest mount point first (bind mounts repeat devices).
-        let mount: Option<&Mount> = mounts
-            .iter()
-            .filter(|m| m.major == major && m.minor == minor)
-            .filter(|m| root.starts_with(&m.target))
-            .max_by_key(|m| m.target.len());
+        // btrfs gives files an anonymous device number that mountinfo doesn't list; then the
+        // deepest mount containing `root` is the one.
+        let containing = |exact: bool| {
+            mounts
+                .iter()
+                .filter(|m| !exact || (m.major == major && m.minor == minor))
+                .filter(|m| root.starts_with(&m.target))
+                .max_by_key(|m| m.target.len())
+        };
+        let mount: Option<&Mount> = containing(true).or_else(|| containing(false));
         let fs_name = mount.map(|m| m.fs.clone()).unwrap_or_default();
         if let Some(m) = mount
             && m.source.starts_with("/dev/")
@@ -167,8 +172,21 @@ mod unix {
             d.device.clone_from(&m.source);
             d.label = label_of(&m.source);
         }
-        hardware(&mut d, major, minor);
+        // The disk behind it: through the block device's numbers, or (btrfs) the mount's source.
+        let (hw_major, hw_minor) = mount
+            .filter(|m| m.major != major || m.minor != minor || m.major == 0)
+            .and_then(|m| source_numbers(&m.source))
+            .unwrap_or((major, minor));
+        hardware(&mut d, hw_major, hw_minor);
         (d, fs_name)
+    }
+
+    /// Major and minor of a block device node such as `/dev/sdj1`, from sysfs.
+    fn source_numbers(source: &str) -> Option<(u32, u32)> {
+        let name = source.strip_prefix("/dev/")?;
+        let dev = read(format!("/sys/class/block/{name}/dev"));
+        let (a, b) = dev.split_once(':')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
     }
 
     /// The label whose `/dev/disk/by-label` link points at `device`.
