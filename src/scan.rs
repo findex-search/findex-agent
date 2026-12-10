@@ -31,10 +31,35 @@ pub enum Mode {
 }
 
 /// The Volume (filesystem) an Index Root lives on.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 pub(crate) fn volume_of(root: &Path) -> anyhow::Result<u64> {
     use std::os::unix::fs::MetadataExt as _;
     Ok(std::fs::metadata(root)?.dev())
+}
+
+/// The Volume an Index Root lives on. Android's storage is FUSE, whose device numbers change on
+/// every boot, so the id comes from the root's path instead (`/storage/<uuid>` and
+/// `/storage/emulated/0` are stable).
+#[cfg(target_os = "android")]
+pub(crate) fn volume_of(root: &Path) -> anyhow::Result<u64> {
+    Ok(path_volume_id(&std::fs::canonicalize(root)?))
+}
+
+/// A stable Volume id from a path: 64-bit FNV-1a, kept within `i64` and above the range of
+/// device numbers.
+#[cfg(unix)]
+#[cfg_attr(
+    not(target_os = "android"),
+    allow(dead_code, reason = "Android only; tested everywhere")
+)]
+pub(crate) fn path_volume_id(path: &Path) -> u64 {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in path.as_os_str().as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (h & ((1 << 62) - 1)) | (1 << 62)
 }
 
 /// Walks `root`, calling `emit` for every Entry except the `excludes` subtrees. Doesn't cross
@@ -52,7 +77,10 @@ pub(crate) fn scan(
     use std::os::unix::ffi::OsStrExt as _;
     use walkdir::os::unix::MetadataExt as _;
 
-    let device = volume_of(root)?;
+    let device = {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(root)?.dev()
+    };
     let mut count = 0u64;
     let mut skipped = 0u64;
     let mut parents: std::collections::HashMap<std::path::PathBuf, u64> =
@@ -326,4 +354,18 @@ pub(crate) fn read_changes(
         }
     }
     Ok(Some((changes, crate::usn::encode_cursor(id, usn))))
+}
+
+#[cfg(all(test, unix))]
+mod volume_id_tests {
+    use super::path_volume_id;
+    use std::path::Path;
+
+    #[test]
+    fn path_volume_ids_are_stable_distinct_and_fit_i64() {
+        let a = path_volume_id(Path::new("/storage/2713-B1C5"));
+        assert_eq!(a, path_volume_id(Path::new("/storage/2713-B1C5")));
+        assert_ne!(a, path_volume_id(Path::new("/storage/emulated/0")));
+        assert!(i64::try_from(a).is_ok() && a >= 1 << 62);
+    }
 }
