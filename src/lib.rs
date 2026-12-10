@@ -2,6 +2,7 @@
 //! `findex-android`) share it. One sync run Scans an Index Root and sends it to the Server;
 //! a Watch keeps following changes where the Change Source allows.
 
+pub mod archive;
 mod client;
 mod conn;
 pub mod control;

@@ -11,6 +11,8 @@
 //!   fetch File content (opening Results) while connected, `--allow-thumbnails` lets it ask for
 //!   Live Thumbnails of images; `--transfer-deny <path>` (repeatable)
 //!   never serves a subtree. Keys and credential files are never served.
+//! - `--archives` on `sync` (Unix walks): index the Entries inside zip, tar and tar.gz files
+//!   as if the archive were a Folder.
 //! - `--battery-pause [--battery-grace-minutes <n>]` and `--battery-min <percent>` on `sync`
 //!   (laptops): hold background syncing while on battery (after n minutes, default 5) or once
 //!   the battery is below the level; it resumes on the charger.
@@ -101,6 +103,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                 });
             }
+            findex_agent::archive::enable(args.iter().any(|a| a == "--archives"));
             // Battery rules (laptops): hold background syncing on battery.
             let rules = findex_agent::power::Rules {
                 only_charging: args.iter().any(|a| a == "--battery-pause"),

@@ -130,6 +130,13 @@ pub(crate) fn scan(
             }),
         })?;
         count += 1;
+        // Archives read as Folders (`--archives`).
+        if kind == EntryKind::File
+            && crate::archive::enabled()
+            && crate::archive::is_archive(name.as_bytes())
+        {
+            crate::archive::expand(e.path(), local_id, &mut emit)?;
+        }
     }
     // A directory walk has no resumable Cursor.
     Ok(Scanned {
