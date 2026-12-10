@@ -12,6 +12,9 @@
 //! archive keeps its Local ID. Deleting or changing the archive drops its old Entries the way a
 //! Folder's are (the Server deletes the subtree; a Reconcile drops what it didn't see).
 
+// The NTFS Change Source (Windows) doesn't expand archives yet; only Unix walks call this.
+#![cfg_attr(windows, allow(dead_code))]
+
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::Path;
