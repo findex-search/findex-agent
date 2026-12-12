@@ -57,13 +57,11 @@ impl Props {
     }
 
     /// Whether `key` is set.
-    #[cfg(any(unix, test))]
     pub(crate) fn has(&self, key: &str) -> bool {
         self.0.contains_key(key)
     }
 
     /// The text value of `key`, if it's text.
-    #[cfg(any(windows, test))]
     pub(crate) fn get_text(&self, key: &str) -> Option<&str> {
         match self.0.get(key)?.kind.as_ref()? {
             Kind::Text(t) => Some(t),
@@ -72,7 +70,6 @@ impl Props {
     }
 
     /// The integer value of `key`, if it's an integer.
-    #[cfg(test)]
     pub(crate) fn get_int(&self, key: &str) -> Option<i64> {
         match self.0.get(key)?.kind.as_ref()? {
             Kind::Int(i) => Some(*i),
@@ -81,7 +78,6 @@ impl Props {
     }
 
     /// The value of `key`, if any.
-    #[cfg(test)]
     pub(crate) fn get(&self, key: &str) -> Option<&Kind> {
         self.0.get(key)?.kind.as_ref()
     }

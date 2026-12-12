@@ -13,13 +13,11 @@ use crate::props::Props;
 /// The Volume Properties of the Volume `root` is on, plus its filesystem name.
 pub(crate) fn info(root: &Path) -> (Props, String) {
     #[cfg(windows)]
-    {
-        crate::windisk::info(root)
-    }
+    let (mut p, fs) = crate::windisk::info(root);
     #[cfg(unix)]
-    {
-        crate::sysfs::info(root)
-    }
+    let (mut p, fs) = crate::sysfs::info(root);
+    crate::boot::type_name(&mut p);
+    (p, fs)
 }
 
 /// `volume.display_name` for a Windows Index Root: `WinData (G:)` when the root is the whole

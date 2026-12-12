@@ -4,6 +4,7 @@
 // Elsewhere only the tests use it; some parsers have none yet.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use crate::boot::guid_at;
 use crate::props::Props;
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
@@ -40,23 +41,6 @@ fn c_string_at(b: &[u8], field: usize) -> String {
     };
     let end = rest.iter().position(|&c| c == 0).unwrap_or(rest.len());
     String::from_utf8_lossy(&rest[..end]).trim().to_owned()
-}
-
-/// A GUID at `at` in its usual lowercase form (`ebd0a0a2-b9e5-4433-87c0-68b6b72699c7`).
-pub(crate) fn guid_at(b: &[u8], at: usize) -> Option<String> {
-    let g = b.get(at..at + 16)?;
-    let d1 = u32_at(g, 0)?;
-    let d2 = u16_at(g, 4)?;
-    let d3 = u16_at(g, 6)?;
-    let tail = g[10..16].iter().fold(String::new(), |mut t, x| {
-        use std::fmt::Write as _;
-        let _ = write!(t, "{x:02x}");
-        t
-    });
-    Some(format!(
-        "{d1:08x}-{d2:04x}-{d3:04x}-{:02x}{:02x}-{tail}",
-        g[8], g[9]
-    ))
 }
 
 /// UTF-16 text up to the first NUL.
@@ -198,6 +182,10 @@ pub(crate) fn geometry(p: &mut Props, b: &[u8]) {
 
 /// `NTFS_VOLUME_DATA_BUFFER` (96 bytes) and the `NTFS_EXTENDED_VOLUME_DATA` after it.
 pub(crate) fn ntfs_volume_data(p: &mut Props, b: &[u8]) {
+    // `VolumeSerialNumber` @0: the 64-bit serial Linux's blkid shows as the NTFS UUID.
+    if let Some(n) = u64_at(b, 0).filter(|&n| n != 0) {
+        p.text("fs.uuid", &format!("{n:016X}"));
+    }
     for (at, key) in [
         (16, "fs.ntfs.total_clusters_count"),
         (24, "fs.ntfs.free_clusters_count"),
@@ -229,6 +217,16 @@ pub(crate) fn ntfs_volume_data(p: &mut Props, b: &[u8]) {
         if let Some(v) = u16_at(b, 102) {
             p.int("fs.ntfs.version_minor", v.into());
         }
+    }
+}
+
+/// `fs.uuid` of a FAT/exFAT volume from its 32-bit serial, as blkid prints it (`1A2B-3C4D`).
+pub(crate) fn fat_uuid(p: &mut Props, fs: &str, serial: u32) {
+    if matches!(fs, "fat" | "fat32" | "exfat") && serial != 0 {
+        p.text(
+            "fs.uuid",
+            &format!("{:04X}-{:04X}", serial >> 16, serial & 0xffff),
+        );
     }
 }
 
@@ -429,6 +427,7 @@ mod tests {
         b[44..48].copy_from_slice(&4096u32.to_le_bytes());
         b[48..52].copy_from_slice(&1024u32.to_le_bytes());
         b[56..64].copy_from_slice(&(512u64 << 20).to_le_bytes());
+        b[0..8].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
         b[96..100].copy_from_slice(&32u32.to_le_bytes());
         b[100] = 3;
         b[102] = 1;
@@ -438,6 +437,11 @@ mod tests {
         assert_eq!(p.get_int("fs.ntfs.file_record_bytes"), Some(1024));
         assert_eq!(p.get_int("fs.ntfs.mft_bytes"), Some(512 << 20));
         assert_eq!(p.get_int("fs.ntfs.version_minor"), Some(1));
+        assert_eq!(p.get_text("fs.uuid"), Some("0123456789ABCDEF"));
+        let mut f = Props::default();
+        fat_uuid(&mut f, "fat32", 0x1a2b_3c4d);
+        fat_uuid(&mut p, "ntfs", 1);
+        assert_eq!(f.get_text("fs.uuid"), Some("1A2B-3C4D"));
 
         let mut d = vec![0u8; 64];
         d[10] = 1;

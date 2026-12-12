@@ -64,7 +64,70 @@ pub(crate) fn info(root: &Path) -> (Props, String) {
         }
     }
     hardware(&mut p, hw_major, hw_minor);
+    if let Some(m) = mount {
+        superblocks(&mut p, m);
+        crate::boot::efi_bootloaders(&mut p, Path::new(&m.target));
+    }
+    if let Some(disk) = p.get_text("disk.device").map(str::to_owned) {
+        crate::boot::disk_header(&mut p, &disk);
+    }
     (p, fs_name)
+}
+
+/// What only the on-disk superblocks hold (ext4 state, times and features; btrfs member
+/// devices), read-only from the devices, plus the btrfs feature list from sysfs.
+fn superblocks(p: &mut Props, m: &Mount) {
+    use crate::extsb;
+    let raw = crate::boot::may_read_raw(p);
+    match m.fs.as_str() {
+        "ext4" | "ext3" | "ext2" if raw => {
+            if let Some(sb) = extsb::read_fs(p, &m.source, extsb::EXT_OFFSET, extsb::EXT_LEN) {
+                extsb::ext4(p, &sb);
+            }
+        }
+        "btrfs" => {
+            let Some(dir) = btrfs_dir(&m.source) else {
+                return;
+            };
+            if !p.has("partition.label") {
+                p.text("partition.label", &read(dir.join("label")));
+            }
+            if !p.has("fs.uuid")
+                && let Some(fsid) = dir.file_name()
+            {
+                p.text("fs.uuid", &fsid.to_string_lossy());
+            }
+            let names: Vec<String> = fs::read_dir(dir.join("features"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            p.text("fs.btrfs.features", &extsb::btrfs_features(&names));
+            let devices: Vec<String> = fs::read_dir(dir.join("devices"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| format!("/dev/{}", e.file_name().to_string_lossy()))
+                .collect();
+            for dev in devices.into_iter().filter(|_| raw) {
+                let sb =
+                    extsb::read_at(&dev, extsb::BTRFS_OFFSET, extsb::BTRFS_LEN).or_else(|| {
+                        // The mounted device itself may be readable only through the whole disk.
+                        let same = fs::canonicalize(&dev).ok() == fs::canonicalize(&m.source).ok();
+                        same.then(|| {
+                            extsb::read_fs(p, &m.source, extsb::BTRFS_OFFSET, extsb::BTRFS_LEN)
+                        })?
+                    });
+                if let Some(sb) = sb
+                    && let Some(id) = extsb::btrfs_device(p, &sb)
+                {
+                    p.text(&format!("fs.btrfs.device.{id}.name"), &dev);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Capacity, inodes and limits of the filesystem.
@@ -131,6 +194,9 @@ fn udev(p: &mut Props, major: u32, minor: u32) {
         },
     );
     p.text("partition.guid", get("ID_PART_ENTRY_UUID"));
+    if get("ID_PART_TABLE_TYPE") == "gpt" {
+        p.text("disk.partition_table_guid", get("ID_PART_TABLE_UUID"));
+    }
     p.text(
         "partition.name",
         &decode_hex_escapes(get("ID_PART_ENTRY_NAME")),

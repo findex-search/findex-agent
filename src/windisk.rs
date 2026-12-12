@@ -161,7 +161,9 @@ pub(crate) fn info(root: &Path) -> (Props, String) {
         }
         p.text("disk.device", &device);
         crate::smart::fill(&mut p, &format!("/dev/pd{disk}"));
+        crate::boot::disk_header(&mut p, &device);
     }
+    crate::boot::efi_bootloaders(&mut p, Path::new(&top_str));
     (p, fs_name)
 }
 
@@ -249,7 +251,9 @@ fn volume_information(p: &mut Props, top: &[u16], len: u32) -> String {
     p.uint("fs.serial", serial.into());
     p.uint("fs.max_name_length", max_name.into());
     parse::fs_flags(p, flags);
-    parse::utf16(&fs).to_lowercase()
+    let name = parse::utf16(&fs).to_lowercase();
+    parse::fat_uuid(p, &name, serial);
+    name
 }
 
 /// What the storage stack says about the disk under the volume handle `h`.

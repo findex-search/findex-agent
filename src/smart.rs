@@ -34,7 +34,7 @@ pub(crate) fn fill(p: &mut Props, device: &str) {
     };
     // `-n standby`: don't spin up a sleeping HDD just to read counters.
     let Ok(out) = Command::new(exe)
-        .args(["--json=c", "-a", "-n", "standby", device])
+        .args(["--json=c", "-x", "-n", "standby", device])
         .output()
     else {
         return;
@@ -90,15 +90,125 @@ pub(crate) fn apply(p: &mut Props, v: &Value) {
     if let Some(t) = v["trim"]["supported"].as_bool() {
         p.flag("disk.trim", t);
     }
-    if let Some(n) = v["ata_smart_error_log"]["summary"]["count"].as_u64() {
+    let errors = &v["ata_smart_error_log"];
+    if let Some(n) = errors["extended"]["count"]
+        .as_u64()
+        .or_else(|| errors["summary"]["count"].as_u64())
+    {
         p.uint("smart.error_log_count", n);
     }
+    self_test(p, v);
+    nvme_identity(p, v);
     if let Some(table) = v["ata_smart_attributes"]["table"].as_array() {
         for a in table {
             ata_attribute(p, a);
         }
     }
     nvme_log(p, &v["nvme_smart_health_information_log"]);
+}
+
+/// The last self-test and whether one is running, from the ATA or `NVMe` self-test log.
+fn self_test(p: &mut Props, v: &Value) {
+    let ata = &v["ata_smart_self_test_log"];
+    let ata_last = ata["extended"]["table"]
+        .get(0)
+        .or_else(|| ata["standard"]["table"].get(0));
+    if let Some(t) = ata_last {
+        p.text(
+            "smart.self_test.last_result",
+            &test_result(&t["type"], &t["status"]),
+        );
+        if let Some(h) = t["lifetime_hours"].as_u64() {
+            p.uint("smart.self_test.last_power_on_hours", h);
+        }
+    }
+    // ATA self-test execution status: high nibble 0xF = running.
+    if let Some(s) = v["ata_smart_data"]["self_test"]["status"]["value"].as_u64() {
+        p.flag("smart.self_test.in_progress", s >> 4 == 0xF);
+    }
+    let nvme = &v["nvme_self_test_log"];
+    if let Some(op) = nvme["current_self_test_operation"]["value"].as_u64() {
+        p.flag("smart.self_test.in_progress", op != 0);
+    }
+    if let Some(t) = nvme["table"].get(0) {
+        p.text(
+            "smart.self_test.last_result",
+            &test_result(&t["self_test_code"], &t["self_test_result"]),
+        );
+        if let Some(h) = t["power_on_hours"].as_u64() {
+            p.uint("smart.self_test.last_power_on_hours", h);
+        }
+    }
+}
+
+/// `Extended offline: Aborted by host` from a self-test log row's type and status.
+fn test_result(kind: &Value, status: &Value) -> String {
+    match (kind["string"].as_str(), status["string"].as_str()) {
+        (Some(k), Some(s)) => format!("{k}: {s}"),
+        (None, Some(s)) => s.to_owned(),
+        (Some(k), None) => k.to_owned(),
+        (None, None) => String::new(),
+    }
+}
+
+/// `NVMe` Identify Controller and Namespace fields as smartctl reports them.
+fn nvme_identity(p: &mut Props, v: &Value) {
+    if let Some(s) = v["nvme_version"]["string"].as_str() {
+        p.text("nvme.version", s);
+    }
+    for (json, key) in [
+        ("nvme_number_of_namespaces", "nvme.namespaces_count"),
+        ("nvme_ieee_oui_identifier", "disk.ieee_oui"),
+    ] {
+        if let Some(n) = v[json].as_u64() {
+            p.uint(key, n);
+        }
+    }
+    if let Some(n) = v["nvme_pci_vendor"]["id"].as_u64() {
+        p.uint("disk.pci_vendor_id", n);
+    }
+    let thresholds = &v["nvme_composite_temperature_threshold"];
+    for (json, key) in [
+        ("warning", "nvme.warning_temperature_threshold_c"),
+        ("critical", "nvme.critical_temperature_threshold_c"),
+    ] {
+        if let Some(c) = thresholds[json].as_f64() {
+            p.float(key, c);
+        }
+    }
+    if let Some(ns) = v["nvme_namespaces"].get(0) {
+        if let Some(n) = ns["formatted_lba_size"].as_u64() {
+            p.uint("nvme.lba_bytes", n);
+        }
+        if let (Some(oui), Some(ext)) =
+            (ns["eui64"]["oui"].as_u64(), ns["eui64"]["ext_id"].as_u64())
+        {
+            p.text("nvme.eui64", &format!("{oui:06x}{ext:010x}"));
+        }
+    }
+    if let Some(n) = v["nvme_firmware_update_capabilities"]["slots"].as_u64() {
+        p.uint("nvme.firmware_slots_count", n);
+    }
+    // MDTS is in units of the minimum memory page size, which smartctl takes as 4 KiB.
+    if let Some(pages) = v["nvme_maximum_data_transfer_pages"].as_u64() {
+        p.uint("nvme.max_transfer_bytes", pages.saturating_mul(4096));
+    }
+    let max_w = v["nvme_power_states"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let m = &s["max_power"];
+            let value = m["value"].as_f64()?;
+            let scale = i32::try_from(m["scale"].as_i64()?).ok()?;
+            Some(value / 10f64.powi(scale))
+        })
+        .fold(None, |best: Option<f64>, w| {
+            Some(best.map_or(w, |b| b.max(w)))
+        });
+    if let Some(w) = max_w {
+        p.float("nvme.max_power_w", w);
+    }
 }
 
 /// One row of smartctl's `ata_smart_attributes.table`.
@@ -247,6 +357,72 @@ mod tests {
             !p.has("smart.000_bogus.normalized"),
             "id 0 is not an attribute"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ata_logs_give_self_test_and_errors() -> anyhow::Result<()> {
+        let v: Value = serde_json::from_str(
+            r#"{"ata_smart_data":{"self_test":{"status":{"value":249,"string":"in progress"}}},
+                "ata_smart_error_log":{"extended":{"count":12}},
+                "ata_smart_self_test_log":{"extended":{"table":[
+                  {"type":{"value":2,"string":"Extended offline"},
+                   "status":{"value":25,"string":"Aborted by host"},"lifetime_hours":4321}]}}}"#,
+        )?;
+        let mut p = Props::default();
+        apply(&mut p, &v);
+        assert_eq!(p.get_int("smart.error_log_count"), Some(12));
+        assert_eq!(
+            p.get_text("smart.self_test.last_result"),
+            Some("Extended offline: Aborted by host")
+        );
+        assert_eq!(p.get_int("smart.self_test.last_power_on_hours"), Some(4321));
+        assert_eq!(
+            p.get("smart.self_test.in_progress"),
+            Some(&Kind::Flag(true))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nvme_identity_fields() -> anyhow::Result<()> {
+        let v: Value = serde_json::from_str(
+            r#"{"nvme_pci_vendor":{"id":4096,"subsystem_id":4096},"nvme_ieee_oui_identifier":1193046,
+                "nvme_version":{"string":"1.4","value":66560},"nvme_number_of_namespaces":1,
+                "nvme_namespaces":[{"id":1,"formatted_lba_size":512,"eui64":{"oui":1193046,"ext_id":42}}],
+                "nvme_firmware_update_capabilities":{"value":22,"slots":3},
+                "nvme_maximum_data_transfer_pages":64,
+                "nvme_composite_temperature_threshold":{"warning":80,"critical":85},
+                "nvme_power_states":[{"max_power":{"value":350,"scale":2}},{"max_power":{"value":7,"scale":1}},
+                  {"max_power":{"value":50,"scale":4}}],
+                "nvme_self_test_log":{"current_self_test_operation":{"value":0},"table":[
+                  {"self_test_code":{"string":"Short"},"self_test_result":{"value":0,"string":"Completed without error"},
+                   "power_on_hours":99}]}}"#,
+        )?;
+        let mut p = Props::default();
+        apply(&mut p, &v);
+        assert_eq!(p.get_text("nvme.version"), Some("1.4"));
+        assert_eq!(p.get_int("nvme.namespaces_count"), Some(1));
+        assert_eq!(p.get_int("nvme.lba_bytes"), Some(512));
+        assert_eq!(p.get_text("nvme.eui64"), Some("123456000000002a"));
+        assert_eq!(p.get_int("disk.pci_vendor_id"), Some(4096));
+        assert_eq!(p.get_int("disk.ieee_oui"), Some(1_193_046));
+        assert_eq!(p.get_int("nvme.firmware_slots_count"), Some(3));
+        assert_eq!(p.get_int("nvme.max_transfer_bytes"), Some(262_144));
+        assert_eq!(p.get("nvme.max_power_w"), Some(&Kind::Float(3.5)));
+        assert_eq!(
+            p.get("nvme.critical_temperature_threshold_c"),
+            Some(&Kind::Float(85.0))
+        );
+        assert_eq!(
+            p.get("smart.self_test.in_progress"),
+            Some(&Kind::Flag(false))
+        );
+        assert_eq!(
+            p.get_text("smart.self_test.last_result"),
+            Some("Short: Completed without error")
+        );
+        assert_eq!(p.get_int("smart.self_test.last_power_on_hours"), Some(99));
         Ok(())
     }
 

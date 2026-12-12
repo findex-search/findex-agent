@@ -4,12 +4,15 @@
 
 pub mod archive;
 mod bitlocker;
+mod boot;
 mod btrfs;
 mod client;
 mod conn;
 pub mod control;
 mod dirinfo;
 mod disk;
+#[cfg(unix)]
+mod extsb;
 mod fanotify;
 mod fscaps;
 mod idcache;
