@@ -13,15 +13,22 @@ pub mod ipc;
 mod ntfs;
 pub mod pipe;
 pub mod power;
+mod props;
 mod scan;
 mod serve;
 mod smart;
 mod source;
 mod state;
+#[cfg(unix)]
+mod sysfs;
 mod thumbs;
 mod usn;
 #[cfg(windows)]
+mod windisk;
+#[cfg(windows)]
 mod winipc;
+#[cfg(any(windows, test))]
+mod winstorage;
 mod winwalk;
 
 use std::path::Path;

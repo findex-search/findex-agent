@@ -2,10 +2,10 @@
 //! files are indexed as if the archive were a Folder, so a path reads `…/photos.zip/2024/a.jpg`.
 //! Opt-in (`--archives`). Only the archive's directory is read where the format allows it (zip:
 //! the central directory, no decompression); tar.gz is decompressed as a stream. Nested
-//! archives are expanded up to [`MAX_DEPTH`] levels when they're small enough to read into memory.
+//! archives are expanded up to `MAX_DEPTH` levels when they're small enough to read into memory.
 //!
-//! Limits guard against archive bombs: [`MAX_ENTRIES`] per archive, [`MAX_STREAM`] decompressed
-//! bytes per tar.gz, [`MAX_NESTED`] bytes for a nested archive.
+//! Limits guard against archive bombs: `MAX_ENTRIES` per archive, `MAX_STREAM` decompressed
+//! bytes per tar.gz, `MAX_NESTED` bytes for a nested archive.
 //!
 //! Local IDs: an Entry inside an archive gets `TAG | hash(archive Local ID, inner path)`, with the
 //! top bit set, so it can't collide with an inode and stays the same across Reconciles while the

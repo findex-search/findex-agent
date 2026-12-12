@@ -341,7 +341,7 @@ struct Root {
     gap_pause: std::time::Duration,
 }
 
-/// Announces `root`'s Volume (with its disk details) and returns where the Server left off.
+/// Announces `root`'s Volume (with its Volume Properties) and returns where the Server left off.
 async fn announce(
     conn: &Conn,
     reply: &HelloReply,
@@ -354,7 +354,7 @@ async fn announce(
     let mount = std::path::Path::new(shown)
         .parent()
         .map_or_else(|| shown.to_owned(), |p| p.to_string_lossy().into_owned());
-    let (disk, filesystem) = {
+    let (props, filesystem) = {
         let root = root.to_path_buf();
         tokio::task::spawn_blocking(move || crate::disk::info(&root)).await?
     };
@@ -370,7 +370,7 @@ async fn announce(
         }],
         volume_path: volume_path(root),
         filesystem,
-        disk: Some(disk),
+        properties: props.into_map(),
         ..VolumeAnnounce::default()
     }))
     .await?;

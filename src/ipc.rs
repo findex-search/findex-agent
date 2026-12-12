@@ -2,7 +2,7 @@
 //! connection (`status`, `pause`, `resume`, `sync-now`), answered with one line.
 //!
 //! - Windows: the named pipe `\\.\pipe\findex-agent`, whose ACL admits only SYSTEM,
-//!   Administrators and the interactive user ([`crate::winipc`]).
+//!   Administrators and the interactive user (`crate::winipc`).
 //! - Unix: a socket in the state folder, mode 0600 (its owner and root only).
 
 use std::sync::Arc;

@@ -1,0 +1,460 @@
+//! Volume Properties on Linux and Android from files the kernel and udev publish: `statvfs`,
+//! `/proc/self/mountinfo`, sysfs (`/sys/dev/block`, `/sys/fs/btrfs`, `/sys/fs/ext4`) and the udev
+//! database (`/run/udev/data`). No ioctls: btrfs profiles, checksum and device error counters are
+//! in sysfs too. Whatever isn't readable (an Android app sandbox, a container) is left out.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+
+use crate::disk::{Mount, bus_and_port, parse_mountinfo, unraid_member};
+use crate::props::Props;
+
+fn read(p: impl AsRef<Path>) -> String {
+    fs::read_to_string(p)
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+}
+
+fn read_u64(p: impl AsRef<Path>) -> Option<u64> {
+    read(p).parse().ok()
+}
+
+pub(crate) fn info(root: &Path) -> (Props, String) {
+    let mut p = Props::default();
+    statvfs(&mut p, root);
+    let Ok(meta) = fs::metadata(root) else {
+        return (p, String::new());
+    };
+    let dev = meta.dev();
+    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
+    let mounts = parse_mountinfo(&read("/proc/self/mountinfo"));
+    // The mount whose device matches, deepest mount point first (bind mounts repeat devices).
+    // btrfs gives files an anonymous device number that mountinfo doesn't list; then the
+    // deepest mount containing `root` is the one.
+    let containing = |exact: bool| {
+        mounts
+            .iter()
+            .filter(|m| !exact || (m.major == major && m.minor == minor))
+            .filter(|m| root.starts_with(&m.target))
+            .max_by_key(|m| m.target.len())
+    };
+    let mount: Option<&Mount> = containing(true).or_else(|| containing(false));
+    let fs_name = mount.map(|m| m.fs.clone()).unwrap_or_default();
+    if let Some(m) = mount {
+        p.text("fs.mount_options", &m.options);
+        p.text("fs.options", &m.super_options);
+    }
+    // The block device behind it: its own numbers, or (btrfs) the mount's source.
+    let (hw_major, hw_minor) = mount
+        .filter(|m| m.major != major || m.minor != minor || m.major == 0)
+        .and_then(|m| source_numbers(&m.source))
+        .unwrap_or((major, minor));
+    if let Some(m) = mount.filter(|m| m.source.starts_with("/dev/")) {
+        p.text("partition.device", &m.source);
+    }
+    udev(&mut p, hw_major, hw_minor);
+    partition(&mut p, hw_major, hw_minor);
+    if let Some(m) = mount {
+        match m.fs.as_str() {
+            "btrfs" => btrfs(&mut p, m),
+            "ext4" | "ext3" | "ext2" => ext4(&mut p, m),
+            _ => {}
+        }
+    }
+    hardware(&mut p, hw_major, hw_minor);
+    (p, fs_name)
+}
+
+/// Capacity, inodes and limits of the filesystem.
+fn statvfs(p: &mut Props, root: &Path) {
+    let Ok(st) = rustix::fs::statvfs(root) else {
+        return;
+    };
+    p.uint(
+        "partition.total_bytes",
+        st.f_blocks.saturating_mul(st.f_frsize),
+    );
+    p.uint(
+        "partition.free_bytes",
+        st.f_bavail.saturating_mul(st.f_frsize),
+    );
+    p.uint("fs.block_bytes", st.f_frsize);
+    if st.f_files > 0 {
+        p.uint("fs.inodes_count", st.f_files);
+        p.uint("fs.inodes_free_count", st.f_ffree);
+    }
+    p.uint("fs.max_name_length", st.f_namemax);
+    p.flag(
+        "fs.read_only",
+        st.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY),
+    );
+}
+
+/// Major and minor of a block device node such as `/dev/sdj1`, from sysfs.
+fn source_numbers(source: &str) -> Option<(u32, u32)> {
+    let name = source.strip_prefix("/dev/")?;
+    let name = Path::new(name).file_name()?.to_string_lossy().into_owned();
+    let dev = read(format!("/sys/class/block/{name}/dev"));
+    let (a, b) = dev.split_once(':')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+/// The `E:KEY=value` lines of udev's database entry for a block device.
+fn udev_env(major: u32, minor: u32) -> BTreeMap<String, String> {
+    read(format!("/run/udev/data/b{major}:{minor}"))
+        .lines()
+        .filter_map(|l| l.strip_prefix("E:")?.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+/// Label, UUIDs and partition table entry as udev's blkid probe saw them.
+fn udev(p: &mut Props, major: u32, minor: u32) {
+    let env = udev_env(major, minor);
+    let get = |k: &str| env.get(k).map(String::as_str).unwrap_or_default();
+    p.text(
+        "partition.label",
+        &decode_hex_escapes(get("ID_FS_LABEL_ENC")),
+    );
+    if !p.has("partition.label") {
+        p.text("partition.label", get("ID_FS_LABEL"));
+    }
+    p.text("fs.uuid", get("ID_FS_UUID"));
+    p.text("fs.version", get("ID_FS_VERSION"));
+    p.text(
+        "partition.style",
+        match get("ID_PART_ENTRY_SCHEME") {
+            "dos" => "mbr",
+            other => other,
+        },
+    );
+    p.text("partition.guid", get("ID_PART_ENTRY_UUID"));
+    p.text(
+        "partition.name",
+        &decode_hex_escapes(get("ID_PART_ENTRY_NAME")),
+    );
+    let ty = get("ID_PART_ENTRY_TYPE");
+    if let Some(hex) = ty.strip_prefix("0x") {
+        if let Ok(t) = i64::from_str_radix(hex, 16) {
+            p.int("partition.mbr_type", t);
+        }
+    } else {
+        p.text("partition.type_guid", ty);
+    }
+    if let Some(flags) = get("ID_PART_ENTRY_FLAGS")
+        .strip_prefix("0x")
+        .and_then(|h| u64::from_str_radix(h, 16).ok())
+    {
+        if get("ID_PART_ENTRY_SCHEME") == "dos" {
+            p.flag("partition.bootable", flags & 0x80 != 0);
+        } else {
+            p.uint("partition.gpt_attributes", flags);
+        }
+    }
+}
+
+/// Number, offset and size of the partition, from sysfs (sizes there are 512-byte units).
+fn partition(p: &mut Props, major: u32, minor: u32) {
+    let dir = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
+    let Some(number) = read_u64(dir.join("partition")) else {
+        return;
+    };
+    p.uint("partition.number", number);
+    if let Some(start) = read_u64(dir.join("start")) {
+        p.uint("partition.offset_bytes", start.saturating_mul(512));
+    }
+    if let Some(size) = read_u64(dir.join("size")) {
+        p.uint("partition.size_bytes", size.saturating_mul(512));
+    }
+}
+
+/// btrfs: subvolume and compression from the mount, profiles, checksum and per-device error
+/// counters from `/sys/fs/btrfs/<fsid>`.
+fn btrfs(p: &mut Props, m: &Mount) {
+    p.text("fs.btrfs.subvolume", &m.root);
+    for opt in m.super_options.split(',') {
+        match opt.split_once('=') {
+            Some(("subvolid", id)) => {
+                if let Ok(id) = id.parse::<u64>() {
+                    p.uint("fs.btrfs.subvolume_id", id);
+                }
+            }
+            Some(("compress" | "compress-force", c)) => p.text("fs.btrfs.compression", c),
+            _ => {}
+        }
+    }
+    let Some(dir) = btrfs_dir(&m.source) else {
+        return;
+    };
+    p.text(
+        "fs.btrfs.csum_type",
+        read(dir.join("checksum"))
+            .split(' ')
+            .next()
+            .unwrap_or_default(),
+    );
+    for (key, file) in [
+        ("fs.btrfs.node_bytes", "nodesize"),
+        ("fs.btrfs.sector_bytes", "sectorsize"),
+        ("fs.btrfs.generation", "generation"),
+    ] {
+        if let Some(n) = read_u64(dir.join(file)) {
+            p.uint(key, n);
+        }
+    }
+    for kind in ["data", "metadata", "system"] {
+        let alloc = dir.join("allocation").join(kind);
+        let profiles: Vec<String> = fs::read_dir(&alloc)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().join("total_bytes").exists())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        if let [profile] = profiles.as_slice() {
+            p.text(&format!("fs.btrfs.{kind}_profile"), profile);
+        } else if !profiles.is_empty() {
+            // Mid-conversion (balance): more than one profile at once.
+            p.text(&format!("fs.btrfs.{kind}_profile"), &profiles.join(","));
+        }
+        if let Some(n) = read_u64(alloc.join("bytes_used")) {
+            p.uint(&format!("fs.btrfs.{kind}_used_bytes"), n);
+        }
+        if let Some(n) = read_u64(alloc.join("total_bytes")) {
+            p.uint(&format!("fs.btrfs.{kind}_allocated_bytes"), n);
+        }
+    }
+    let devices: Vec<_> = fs::read_dir(dir.join("devinfo"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect();
+    p.uint("fs.btrfs.devices_count", devices.len() as u64);
+    for d in devices {
+        let id = d.file_name().to_string_lossy().into_owned();
+        for line in read(d.path().join("error_stats")).lines() {
+            if let Some((name, n)) = line.split_once(' ')
+                && let Ok(n) = n.trim().parse::<u64>()
+            {
+                // `write_errs` → `fs.btrfs.device.1.write_errors_count`.
+                let name = name.replace("_errs", "_errors");
+                p.uint(&format!("fs.btrfs.device.{id}.{name}_count"), n);
+            }
+        }
+    }
+}
+
+/// `/sys/fs/btrfs/<fsid>` of the filesystem on the block device `source`.
+fn btrfs_dir(source: &str) -> Option<PathBuf> {
+    let name = Path::new(source)
+        .file_name()?
+        .to_string_lossy()
+        .into_owned();
+    let canonical = fs::canonicalize(source)
+        .ok()
+        .and_then(|c| c.file_name().map(|n| n.to_string_lossy().into_owned()));
+    fs::read_dir("/sys/fs/btrfs")
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|fsid| {
+            let devices = fsid.join("devices");
+            devices.join(&name).exists()
+                || canonical.as_ref().is_some_and(|c| devices.join(c).exists())
+        })
+}
+
+/// ext2/3/4: error counters and lifetime writes from `/sys/fs/ext4/<device>`.
+fn ext4(p: &mut Props, m: &Mount) {
+    let Some(name) = Path::new(&m.source).file_name() else {
+        return;
+    };
+    let dir = Path::new("/sys/fs/ext4").join(name);
+    if let Some(kb) = read_u64(dir.join("lifetime_write_kbytes")) {
+        p.uint("fs.ext4.lifetime_written_bytes", kb.saturating_mul(1024));
+    }
+    if let Some(n) = read_u64(dir.join("errors_count")) {
+        p.uint("fs.ext4.errors_count", n);
+    }
+    for (file, key) in [
+        ("first_error_time", "fs.ext4.first_error_at"),
+        ("last_error_time", "fs.ext4.last_error_at"),
+    ] {
+        if let Ok(t) = read(dir.join(file)).parse::<i64>()
+            && t > 0
+        {
+            p.time_secs(key, t);
+        }
+    }
+}
+
+/// udev writes special characters in labels as `\x20`.
+fn decode_hex_escapes(s: &str) -> String {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("\\x") {
+        out.extend_from_slice(&rest.as_bytes()[..i]);
+        if let Some(b) = rest
+            .get(i + 2..i + 4)
+            .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(b);
+            rest = &rest[i + 4..];
+        } else {
+            out.extend_from_slice(b"\\x");
+            rest = &rest[i + 2..];
+        }
+    }
+    out.extend_from_slice(rest.as_bytes());
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The disk under a block device: model, serial, bus, sector sizes, TRIM, temperature, SMART.
+fn hardware(p: &mut Props, major: u32, minor: u32) {
+    let Ok(mut dev) = fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")) else {
+        return;
+    };
+    // A partition's disk is its parent directory.
+    if dev.join("partition").exists()
+        && let Some(parent) = dev.parent()
+    {
+        dev = parent.to_path_buf();
+    }
+    // An Unraid array disk (`md1p1`) is a virtual device over one physical disk.
+    if let Some(name) = dev.file_name().map(|n| n.to_string_lossy().into_owned())
+        && let Some(member) = unraid_member(&name, &read("/proc/mdstat"))
+    {
+        dev = PathBuf::from(format!("/sys/block/{member}"));
+    }
+    let device = dev.join("device");
+    p.text("disk.vendor", &read(device.join("vendor")));
+    p.text("disk.model", &read(device.join("model")));
+    if !p.has("disk.model") {
+        p.text("disk.model", &read(device.join("name"))); // SD/eMMC
+    }
+    for f in [device.join("serial"), dev.join("serial")] {
+        if !p.has("disk.serial") {
+            p.text("disk.serial", &read(f));
+        }
+    }
+    p.text("disk.wwn", &read(device.join("wwid")));
+    for f in ["firmware_rev", "rev", "fwrev"] {
+        if !p.has("disk.firmware") {
+            p.text("disk.firmware", &read(device.join(f)));
+        }
+    }
+    p.flag("disk.removable", read(dev.join("removable")) == "1");
+    match read(dev.join("queue/rotational")).as_str() {
+        "1" => p.flag("disk.rotational", true),
+        "0" => p.flag("disk.rotational", false),
+        _ => {}
+    }
+    if let Some(n) = read_u64(dev.join("size")) {
+        p.uint("disk.size_bytes", n.saturating_mul(512));
+    }
+    if let Some(n) = read_u64(dev.join("queue/logical_block_size")) {
+        p.uint("disk.logical_sector_bytes", n);
+    }
+    if let Some(n) = read_u64(dev.join("queue/physical_block_size")) {
+        p.uint("disk.physical_sector_bytes", n);
+    }
+    if let Some(n) = read_u64(dev.join("queue/discard_max_bytes")) {
+        p.flag("disk.trim", n > 0);
+    }
+    let sys_path = dev.to_string_lossy().into_owned();
+    let (bus, port) = bus_and_port(&sys_path);
+    p.text(
+        "disk.bus",
+        match (bus, read(device.join("type")).as_str()) {
+            ("sd", "MMC") => "emmc",
+            (b, _) => b,
+        },
+    );
+    p.text("disk.port", &port);
+    if bus == "usb" {
+        // The USB device directory (with `speed`, in Mbit/s) is an ancestor of the block device.
+        if let Some(mbps) = dev
+            .ancestors()
+            .map(|a| read(a.join("speed")))
+            .find(|s| !s.is_empty())
+            .and_then(|s| s.parse::<f64>().ok())
+        {
+            p.float("disk.usb_speed_mbps", mbps);
+        }
+    }
+    if bus == "sd" {
+        mmc(p, &device);
+    }
+    temperature(p, &device);
+    if let Some(name) = dev.file_name() {
+        let disk = format!("/dev/{}", name.to_string_lossy());
+        p.text("disk.device", &disk);
+        crate::smart::fill(p, &disk);
+    }
+}
+
+/// SD card and eMMC identity registers (CID), as the mmc driver publishes them.
+fn mmc(p: &mut Props, device: &Path) {
+    for (file, key) in [
+        ("manfid", "disk.mmc.manufacturer_id"),
+        ("oemid", "disk.mmc.oem_id"),
+    ] {
+        if let Some(n) = read(device.join(file))
+            .strip_prefix("0x")
+            .and_then(|h| i64::from_str_radix(h, 16).ok())
+        {
+            p.int(key, n);
+        }
+    }
+    p.text("disk.mmc.manufactured", &read(device.join("date")));
+    p.text("disk.mmc.cid", &read(device.join("cid")));
+}
+
+/// Drive temperature from the kernel's hwmon (`NVMe`, or SATA with `drivetemp`), in millidegrees.
+fn temperature(p: &mut Props, device: &Path) {
+    let hwmon = fs::read_dir(device.join("hwmon"))
+        .into_iter()
+        .chain(fs::read_dir(device.join("device/hwmon")))
+        .flatten()
+        .flatten()
+        .next();
+    if let Some(h) = hwmon
+        && let Ok(milli) = read(h.path().join("temp1_input")).parse::<i32>()
+    {
+        p.float("disk.temperature_c", f64::from(milli) / 1000.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_escapes_in_labels() {
+        assert_eq!(decode_hex_escapes("My\\x20Disk"), "My Disk");
+        assert_eq!(decode_hex_escapes("D\\xc3\\xa4ten"), "Däten");
+        assert_eq!(decode_hex_escapes("odd\\x"), "odd\\x");
+    }
+
+    #[test]
+    fn btrfs_mount_options() {
+        let m = Mount {
+            major: 0,
+            minor: 40,
+            root: "/@home".into(),
+            target: "/home".into(),
+            options: "rw,noatime".into(),
+            fs: "btrfs".into(),
+            source: "/dev/does-not-exist".into(),
+            super_options: "rw,compress=zstd:3,ssd,space_cache=v2,subvolid=257,subvol=/@home"
+                .into(),
+        };
+        let mut p = Props::default();
+        btrfs(&mut p, &m);
+        assert_eq!(p.get_text("fs.btrfs.subvolume"), Some("/@home"));
+        assert_eq!(p.get_int("fs.btrfs.subvolume_id"), Some(257));
+        assert_eq!(p.get_text("fs.btrfs.compression"), Some("zstd:3"));
+    }
+}

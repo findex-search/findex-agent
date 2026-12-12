@@ -1,0 +1,239 @@
+//! Volume Properties on Windows: capacity and filesystem through `GetDiskFreeSpace(Ex)W` and
+//! `GetVolumeInformationW`, partition and disk through the volume and storage IOCTLs (all of which
+//! need no data access, so no administrator rights), NTFS volume data through
+//! `FSCTL_GET_NTFS_VOLUME_DATA`, and SMART through smartctl. An OS-API module: each `unsafe`
+//! block wraps one Win32 call, with its invariants under `// SAFETY:`. The buffers are parsed in
+//! the safe `crate::winstorage`.
+#![allow(unsafe_code)]
+
+use std::ffi::c_void;
+use std::io;
+use std::path::Path;
+
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetDiskFreeSpaceW,
+    GetVolumeInformationW, GetVolumePathNameW, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::{
+    FSCTL_GET_NTFS_VOLUME_DATA, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_PARTITION_INFO_EX,
+    IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+    StorageAccessAlignmentProperty, StorageDeviceProperty, StorageDeviceSeekPenaltyProperty,
+    StorageDeviceTemperatureProperty, StorageDeviceTrimProperty,
+};
+
+use crate::ntfs::{Handle, wide};
+use crate::props::Props;
+use crate::winstorage as parse;
+
+/// `CTL_CODE(IOCTL_VOLUME_BASE, 0, METHOD_BUFFERED, FILE_ANY_ACCESS)`; not in windows-sys.
+const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+
+/// One `DeviceIoControl` call on `handle`; returns the bytes written to `out`.
+fn device_ioctl<I>(
+    handle: HANDLE,
+    code: u32,
+    input: Option<&I>,
+    out: &mut [u8],
+) -> io::Result<usize> {
+    let mut returned = 0u32;
+    let (ptr, len) = match input {
+        Some(i) => (
+            std::ptr::from_ref(i).cast::<c_void>(),
+            u32::try_from(size_of::<I>()).map_err(|_| io::Error::other("ioctl input too large"))?,
+        ),
+        None => (std::ptr::null(), 0),
+    };
+    let out_len =
+        u32::try_from(out.len()).map_err(|_| io::Error::other("ioctl buffer too large"))?;
+    // SAFETY: `handle` is open for the duration of the call; `ptr` is null with length 0 or points
+    // to a live `I` of `len` bytes; `out` is a live, writable buffer of `out_len` bytes; the call
+    // is synchronous (no OVERLAPPED), so no pointer outlives it.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            code,
+            ptr,
+            len,
+            out.as_mut_ptr().cast::<c_void>(),
+            out_len,
+            &raw mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(returned as usize)
+}
+
+/// Opens a volume or disk device (`\\.\C:`, `\\.\PhysicalDrive0`) for property queries only,
+/// which needs no administrator rights.
+fn open_device(path: &str) -> io::Result<Handle> {
+    let w = wide(path);
+    // SAFETY: `w` is NUL-terminated and outlives the call; security attributes and template are
+    // optional (null). Access 0 asks for no data access, only device queries.
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Handle(h))
+}
+
+/// A standard `IOCTL_STORAGE_QUERY_PROPERTY` for `property`; the reply is in `out[..n]`.
+fn property_query(handle: HANDLE, property: i32, out: &mut [u8]) -> Option<usize> {
+    let q = STORAGE_PROPERTY_QUERY {
+        PropertyId: property,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    device_ioctl(handle, IOCTL_STORAGE_QUERY_PROPERTY, Some(&q), out).ok()
+}
+
+/// The Volume Properties of the Volume `root` is on, plus its filesystem name.
+pub(crate) fn info(root: &Path) -> (Props, String) {
+    let mut p = Props::default();
+    let shown = root.to_string_lossy();
+    let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_owned();
+    let w = wide(&shown);
+    let mut top = [0u16; 261];
+    let Ok(top_len) = u32::try_from(top.len()) else {
+        return (p, String::new());
+    };
+    // SAFETY: `w` is NUL-terminated and outlives the call; `top` is writable for its length.
+    if unsafe { GetVolumePathNameW(w.as_ptr(), top.as_mut_ptr(), top_len) } == 0 {
+        return (p, String::new());
+    }
+    let top_str = parse::utf16(&top);
+    if top_str.len() == 3 && top_str.ends_with(":\\") {
+        p.text("partition.letter", &top_str[..2]);
+    }
+    capacity(&mut p, &top);
+    let fs_name = volume_information(&mut p, &top, top_len);
+    // The volume's device (`\\.\C:`) answers the partition, filesystem and storage queries.
+    let volume_dev = format!(r"\\.\{}", top_str.trim_end_matches('\\'));
+    let Ok(h) = open_device(&volume_dev) else {
+        return (p, fs_name);
+    };
+    let mut buf = vec![0u8; 4096];
+    if let Ok(n) = device_ioctl::<u8>(h.0, IOCTL_DISK_GET_PARTITION_INFO_EX, None, &mut buf) {
+        parse::partition_info(&mut p, &buf[..n]);
+    }
+    if fs_name == "ntfs"
+        && let Ok(n) = device_ioctl::<u8>(h.0, FSCTL_GET_NTFS_VOLUME_DATA, None, &mut buf)
+    {
+        parse::ntfs_volume_data(&mut p, &buf[..n]);
+    }
+    storage(&mut p, h.0, &mut buf);
+    if let Ok(n) = device_ioctl::<u8>(h.0, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, None, &mut buf)
+        && let Some(disk) = parse::disk_extents(&mut p, &buf[..n])
+    {
+        let device = format!(r"\\.\PhysicalDrive{disk}");
+        if let Ok(d) = open_device(&device)
+            && let Ok(n) = device_ioctl::<u8>(d.0, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, None, &mut buf)
+        {
+            parse::geometry(&mut p, &buf[..n]);
+        }
+        p.text("disk.device", &device);
+        crate::smart::fill(&mut p, &format!("/dev/pd{disk}"));
+    }
+    (p, fs_name)
+}
+
+/// Size, free space and cluster size of the volume at `top` (a NUL-terminated root path).
+fn capacity(p: &mut Props, top: &[u16]) {
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: `top` is a NUL-terminated path; both out pointers are valid u64s; the third
+    // (total free bytes) is optional and null.
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            top.as_ptr(),
+            &raw mut free,
+            &raw mut total,
+            std::ptr::null_mut(),
+        )
+    } != 0
+    {
+        p.uint("partition.total_bytes", total);
+        p.uint("partition.free_bytes", free);
+    }
+    let (mut spc, mut bps, mut nfree, mut ntotal) = (0u32, 0u32, 0u32, 0u32);
+    // SAFETY: `top` is a NUL-terminated path; the four out pointers are valid u32s.
+    if unsafe {
+        GetDiskFreeSpaceW(
+            top.as_ptr(),
+            &raw mut spc,
+            &raw mut bps,
+            &raw mut nfree,
+            &raw mut ntotal,
+        )
+    } != 0
+    {
+        p.uint("fs.cluster_bytes", u64::from(spc) * u64::from(bps));
+    }
+}
+
+/// Label, serial, name limit and flags of the volume at `top`; returns the filesystem name.
+fn volume_information(p: &mut Props, top: &[u16], len: u32) -> String {
+    let mut label = [0u16; 261];
+    let mut fs = [0u16; 261];
+    let (mut serial, mut max_name, mut flags) = (0u32, 0u32, 0u32);
+    // SAFETY: `top` is NUL-terminated; `label` and `fs` are writable for `len` (their length);
+    // the serial, component length and flags out pointers are valid u32s.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            top.as_ptr(),
+            label.as_mut_ptr(),
+            len,
+            &raw mut serial,
+            &raw mut max_name,
+            &raw mut flags,
+            fs.as_mut_ptr(),
+            len,
+        )
+    };
+    if ok == 0 {
+        return String::new();
+    }
+    p.text("partition.label", &parse::utf16(&label));
+    p.uint("fs.serial", serial.into());
+    p.uint("fs.max_name_length", max_name.into());
+    parse::fs_flags(p, flags);
+    parse::utf16(&fs).to_lowercase()
+}
+
+/// What the storage stack says about the disk under the volume handle `h`.
+fn storage(p: &mut Props, h: HANDLE, buf: &mut [u8]) {
+    if let Some(n) = property_query(h, StorageDeviceProperty, buf) {
+        parse::device_descriptor(p, &buf[..n]);
+    }
+    if let Some(n) = property_query(h, StorageAccessAlignmentProperty, buf) {
+        parse::access_alignment(p, &buf[..n]);
+    }
+    // DEVICE_SEEK_PENALTY_DESCRIPTOR: `IncursSeekPenalty` @8.
+    if let Some(n) = property_query(h, StorageDeviceSeekPenaltyProperty, buf)
+        && n >= 9
+    {
+        p.flag("disk.rotational", buf[8] != 0);
+    }
+    // DEVICE_TRIM_DESCRIPTOR: `TrimEnabled` @8.
+    if let Some(n) = property_query(h, StorageDeviceTrimProperty, buf)
+        && n >= 9
+    {
+        p.flag("disk.trim", buf[8] != 0);
+    }
+    if let Some(n) = property_query(h, StorageDeviceTemperatureProperty, buf) {
+        parse::temperature(p, &buf[..n]);
+    }
+}
