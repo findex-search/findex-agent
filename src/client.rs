@@ -205,6 +205,9 @@ async fn handshake(
 
 /// Full Scan sent as one Reconcile. Returns the Entry count and the Cursor taken *before* the
 /// Scan, so the Watch also sees everything that changed while it ran.
+/// How long a Reconcile may go without sending before it pings the Server.
+const SCAN_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(60);
+
 async fn reconcile(
     conn: &mut Conn,
     root: &Path,
@@ -239,7 +242,17 @@ async fn reconcile(
         }
         anyhow::Ok(out)
     });
-    while let Some(records) = rx.recv().await {
+    loop {
+        // A slow walk (a paced or throttled Scan of a large non-NTFS volume) may take minutes per
+        // Batch: ping meanwhile, or the Server drops the silent session (180 s).
+        let records = match tokio::time::timeout(SCAN_KEEPALIVE, rx.recv()).await {
+            Ok(Some(r)) => r,
+            Ok(None) => break,
+            Err(_) => {
+                conn.ping().await?;
+                continue;
+            }
+        };
         let changes = records
             .into_iter()
             .map(|r| Change {
