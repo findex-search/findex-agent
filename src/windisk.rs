@@ -10,7 +10,7 @@ use std::ffi::c_void;
 use std::io;
 use std::path::Path;
 
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetDiskFreeSpaceW,
     GetVolumeInformationW, GetVolumePathNameW, OPEN_EXISTING,
@@ -71,13 +71,19 @@ fn device_ioctl<I>(
 /// Opens a volume or disk device (`\\.\C:`, `\\.\PhysicalDrive0`) for property queries only,
 /// which needs no administrator rights.
 fn open_device(path: &str) -> io::Result<Handle> {
+    open_with(path, 0)
+}
+
+/// Opens a device with `access` (0: queries only; `GENERIC_READ` for filesystem controls such
+/// as `FSCTL_GET_NTFS_VOLUME_DATA`, which needs administrator rights or SYSTEM).
+fn open_with(path: &str, access: u32) -> io::Result<Handle> {
     let w = wide(path);
     // SAFETY: `w` is NUL-terminated and outlives the call; security attributes and template are
-    // optional (null). Access 0 asks for no data access, only device queries.
+    // optional (null).
     let h = unsafe {
         CreateFileW(
             w.as_ptr(),
-            0,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             std::ptr::null(),
             OPEN_EXISTING,
@@ -131,7 +137,8 @@ pub(crate) fn info(root: &Path) -> (Props, String) {
         parse::partition_info(&mut p, &buf[..n]);
     }
     if fs_name == "ntfs"
-        && let Ok(n) = device_ioctl::<u8>(h.0, FSCTL_GET_NTFS_VOLUME_DATA, None, &mut buf)
+        && let Ok(r) = open_with(&volume_dev, GENERIC_READ)
+        && let Ok(n) = device_ioctl::<u8>(r.0, FSCTL_GET_NTFS_VOLUME_DATA, None, &mut buf)
     {
         parse::ntfs_volume_data(&mut p, &buf[..n]);
     }
