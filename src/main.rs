@@ -5,7 +5,8 @@
 //!   `findex-server enroll` (pins the Server Identity Key and URL; creates the Device Credential).
 //! - `findex-agent sync <state-dir> <index-root>… [--active] [--watch]`: sync the Index Roots (catch
 //!   up from the Server's Cursor where the Change Source allows, else a full Reconcile); `--watch`
-//!   keeps following changes (NTFS journal). Quiet Mode unless `--active`. `--exclude <path>`
+//!   keeps following changes (USN journal or `ReadDirectoryChangesW` on Windows; fanotify, else
+//!   inotify, else periodic Reconciles on Linux). Quiet Mode unless `--active`. `--exclude <path>`
 //!   (repeatable, Unix) skips a subtree. `--serve [--resync-minutes <n>]` stays connected after
 //!   the sync and reconciles every n minutes (default 60). `--allow-transfers` lets the Server
 //!   fetch File content (opening Results) while connected, `--allow-thumbnails` lets it ask for

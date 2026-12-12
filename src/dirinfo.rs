@@ -34,8 +34,8 @@ pub(crate) fn filetime_to_unix_ns(ft: i64) -> Option<i64> {
 /// One folder entry with everything a Record needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DirEntry {
-    /// Low 64 bits of the 128-bit file ID: the NTFS file reference number, identical to what the
-    /// USN journal reports (`ReFS` uses all 128 bits; not supported yet).
+    /// The 128-bit file ID as a Local ID ([`crate::usn::fold_id`]): on NTFS the file reference
+    /// number, on `ReFS` a hash of all 128 bits; identical to what the USN journal reports.
     pub(crate) file_id: u64,
     pub(crate) name: Vec<u16>,
     pub(crate) attributes: u32,
@@ -123,7 +123,9 @@ pub(crate) fn parse(buf: &[u8]) -> Option<Vec<DirEntry>> {
         let dot = name == [u16::from(b'.')] || name == [u16::from(b'.'), u16::from(b'.')];
         if !dot {
             out.push(DirEntry {
-                file_id: u64::from_le_bytes(rec.get(72..80)?.try_into().ok()?),
+                file_id: crate::usn::fold_id(u128::from_le_bytes(
+                    rec.get(72..88)?.try_into().ok()?,
+                )),
                 name,
                 attributes: u32_at(rec, 56)?,
                 reparse_tag: u32_at(rec, 68)?,

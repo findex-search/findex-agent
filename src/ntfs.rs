@@ -1,4 +1,4 @@
-//! Windows NTFS access through the USN journal. The **only** module of the Agent allowed to use
+//! Windows NTFS and `ReFS` access through the USN journal. The **only** module of the Agent allowed to use
 //! `unsafe`: each block wraps exactly one Win32 call, with its invariants under `// SAFETY:`.
 //! Parsing of what these calls return lives in the safe `usn` and `dirinfo` modules.
 #![allow(unsafe_code)]
@@ -10,16 +10,18 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_NO_MORE_FILES, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-    FileAttributeTagInfo, FileBasicInfo, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo,
-    FileIdType, FileStandardInfo, GetFileInformationByHandleEx, GetVolumeInformationW,
+    CreateFileW, ExtendedFileIdType, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_128, FILE_ID_DESCRIPTOR,
+    FILE_ID_DESCRIPTOR_0, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileAttributeTagInfo,
+    FileBasicInfo, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, FileIdInfo, FileIdType,
+    FileStandardInfo, GetFileInformationByHandleEx, GetVolumeInformationW,
     GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, OPEN_EXISTING, OpenFileById,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
-    FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0,
+    FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, MFT_ENUM_DATA_V1,
+    READ_USN_JOURNAL_DATA_V1, USN_JOURNAL_DATA_V0,
 };
 
 /// Output buffer per `DeviceIoControl` call.
@@ -116,16 +118,18 @@ impl Volume {
         }
     }
 
-    /// Reads journal records from `start_usn` without waiting. Returns the records and the next
-    /// USN to read from.
+    /// Reads journal records (`USN_RECORD_V2`, or `V3` with 128-bit ids on `ReFS`) from
+    /// `start_usn` without waiting. Returns the records and the next USN to read from.
     pub(crate) fn read(&self, journal_id: u64, start_usn: i64) -> io::Result<(Vec<u8>, i64)> {
-        let input = READ_USN_JOURNAL_DATA_V0 {
+        let input = READ_USN_JOURNAL_DATA_V1 {
             StartUsn: start_usn,
             ReasonMask: u32::MAX,
             ReturnOnlyOnClose: 0,
             Timeout: 0,
             BytesToWaitFor: 0,
             UsnJournalID: journal_id,
+            MinMajorVersion: 2,
+            MaxMajorVersion: 3,
         };
         let mut out = vec![0u8; BUF];
         let n = self.ioctl(FSCTL_READ_USN_JOURNAL, &input, &mut out)?;
@@ -138,6 +142,22 @@ impl Volume {
             .map_or(start_usn, i64::from_le_bytes);
         out.truncate(n);
         Ok((out.split_off(8.min(n)), next))
+    }
+}
+
+impl Volume {
+    /// Asks for the first page of `FSCTL_ENUM_USN_DATA` (Names and parents of every file).
+    /// Documented for NTFS only; whether `ReFS` answers it is what this finds out.
+    pub(crate) fn enum_probe(&self) -> io::Result<usize> {
+        let input = MFT_ENUM_DATA_V1 {
+            StartFileReferenceNumber: 0,
+            LowUsn: 0,
+            HighUsn: i64::MAX,
+            MinMajorVersion: 2,
+            MaxMajorVersion: 3,
+        };
+        let mut out = vec![0u8; 64 * 1024];
+        self.ioctl(FSCTL_ENUM_USN_DATA, &input, &mut out)
     }
 }
 
@@ -274,6 +294,76 @@ fn open_by_id(volume_hint: &Handle, frn: u64, access: u32) -> io::Result<Handle>
     Ok(Handle(h))
 }
 
+/// Opens a file or folder by its 128-bit file id (`ReFS`), never following reparse points.
+fn open_by_id128(volume_hint: &Handle, id: u128, access: u32) -> io::Result<Handle> {
+    let desc_size = u32::try_from(size_of::<FILE_ID_DESCRIPTOR>()).map_err(io::Error::other)?;
+    let desc = FILE_ID_DESCRIPTOR {
+        dwSize: desc_size,
+        Type: ExtendedFileIdType,
+        Anonymous: FILE_ID_DESCRIPTOR_0 {
+            ExtendedFileId: FILE_ID_128 {
+                Identifier: id.to_le_bytes(),
+            },
+        },
+    };
+    // SAFETY: as in `open_by_id`: an open handle on the volume, a valid descriptor that outlives
+    // the call, and a null (optional) security attributes pointer.
+    let h = unsafe {
+        OpenFileById(
+            volume_hint.0,
+            &raw const desc,
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Handle(h))
+}
+
+/// Opens a file or folder by path for reading its attributes only, never following reparse
+/// points (cloud placeholders stay offline).
+fn open_attributes(path: &str) -> io::Result<Handle> {
+    let w = wide(path);
+    // SAFETY: `w` is NUL-terminated and outlives the call; optional pointers are null.
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Handle(h))
+}
+
+/// The 128-bit file id of an open file (`FileIdInfo`; NTFS ids are zero-extended).
+pub(crate) fn file_id(h: &Handle) -> io::Result<u128> {
+    let mut id = FILE_ID_INFO::default();
+    info(h, FileIdInfo, &mut id)?;
+    Ok(u128::from_le_bytes(id.FileId.Identifier))
+}
+
+/// Attributes, times, size and 128-bit file id of the file or folder at `path`.
+pub(crate) fn stat_path(path: &str) -> io::Result<(Stat, u128)> {
+    let h = open_attributes(path)?;
+    Ok((stat_handle(&h)?, file_id(&h)?))
+}
+
+/// Like [`stat_by_id`], for a 128-bit `ReFS` id.
+pub(crate) fn stat_by_id128(volume_hint: &Handle, id: u128) -> io::Result<Stat> {
+    stat_handle(&open_by_id128(volume_hint, id, FILE_READ_ATTRIBUTES)?)
+}
+
 /// Opens a folder for listing by its file reference number, so a folder renamed or moved while
 /// a Scan runs is still found.
 pub(crate) fn open_dir_by_id(volume_hint: &Handle, frn: u64) -> io::Result<Handle> {
@@ -283,13 +373,16 @@ pub(crate) fn open_dir_by_id(volume_hint: &Handle, frn: u64) -> io::Result<Handl
 /// Looks up one file by its file reference number, without following reparse points and
 /// without reading content (only `FILE_READ_ATTRIBUTES`), so cloud placeholders stay offline.
 pub(crate) fn stat_by_id(volume_hint: &Handle, frn: u64) -> io::Result<Stat> {
-    let h = open_by_id(volume_hint, frn, FILE_READ_ATTRIBUTES)?;
+    stat_handle(&open_by_id(volume_hint, frn, FILE_READ_ATTRIBUTES)?)
+}
+
+fn stat_handle(h: &Handle) -> io::Result<Stat> {
     let mut basic = FILE_BASIC_INFO::default();
     let mut standard = FILE_STANDARD_INFO::default();
     let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
-    info(&h, FileBasicInfo, &mut basic)?;
-    info(&h, FileStandardInfo, &mut standard)?;
-    info(&h, FileAttributeTagInfo, &mut tag)?;
+    info(h, FileBasicInfo, &mut basic)?;
+    info(h, FileStandardInfo, &mut standard)?;
+    info(h, FileAttributeTagInfo, &mut tag)?;
     Ok(Stat {
         attributes: basic.FileAttributes,
         reparse_tag: tag.ReparseTag,

@@ -4,9 +4,10 @@
 //! uses `ReadDirectoryChangesW` (the `notify` crate), with a full Reconcile when it overflows and
 //! every [`RECONCILE_EVERY`] as a safety net.
 //!
-//! File Identity: these filesystems have no file IDs that are stable and reachable everywhere,
-//! so an Entry's Local ID is a hash of its path below the Index Root. A rename therefore reads as
-//! a delete (the Server drops the old subtree) plus new Entries for the new path.
+//! File Identity: FAT and exFAT have no file IDs that are stable, so an Entry's Local ID is a
+//! hash of its path below the Index Root, and a rename reads as a delete (the Server drops the
+//! old subtree) plus new Entries for the new path. `ReFS` and `WinBtrfs` keep stable file ids;
+//! there the walk uses them (`winids`), and deleted Entries are found by Name (`idcache`).
 //!
 //! Every Reconcile lists every folder: it never skips one by an unchanged folder mtime, which
 //! FAT32 and exFAT don't keep reliably.
@@ -21,9 +22,12 @@ pub(crate) const RECONCILE_EVERY: std::time::Duration = std::time::Duration::fro
 /// Cursor tag of a walked root: the magic and the Watch's generation (random per Watch).
 const CURSOR_MAGIC: &[u8; 8] = b"fdxwalk1";
 
-/// Whether an Index Root can use the NTFS journal: a whole NTFS volume without excluded folders.
+/// Whether an Index Root can use the USN journal: a whole NTFS or `ReFS` volume without
+/// excluded folders (on `ReFS` only when the journal turns out to be active).
 pub(crate) fn use_journal(filesystem: &str, whole_volume: bool, has_excludes: bool) -> bool {
-    filesystem.eq_ignore_ascii_case("NTFS") && whole_volume && !has_excludes
+    (filesystem.eq_ignore_ascii_case("NTFS") || filesystem.eq_ignore_ascii_case("ReFS"))
+        && whole_volume
+        && !has_excludes
 }
 
 /// Whether `root` (without the `\\?\` prefix) is the top folder `top` of its volume.
@@ -99,6 +103,8 @@ mod imp {
         started: Instant,
         whole_volume: bool,
         excludes: Vec<PathBuf>,
+        /// Local IDs by Name when the walk uses the filesystem's own ids (`winids`).
+        ids: Option<crate::idcache::Ids>,
         events: mpsc::Receiver<notify::Result<notify::Event>>,
         _watcher: notify::RecommendedWatcher,
     }
@@ -240,7 +246,12 @@ mod imp {
 
     /// Starts a Watch of `root` (replacing an older one) and returns its generation; `None` when
     /// the filesystem can't be watched (the Watch then reconciles periodically).
-    fn start_watch(root: &Path, whole_volume: bool, excludes: &[PathBuf]) -> Option<u64> {
+    fn start_watch(
+        root: &Path,
+        whole_volume: bool,
+        excludes: &[PathBuf],
+        ids: Option<crate::idcache::Ids>,
+    ) -> Option<u64> {
         let (tx, events) = mpsc::channel();
         let started = notify::recommended_watcher(tx).and_then(|mut w| {
             w.watch(root, notify::RecursiveMode::Recursive)?;
@@ -264,6 +275,7 @@ mod imp {
                 started: Instant::now(),
                 whole_volume,
                 excludes: excludes.to_vec(),
+                ids,
                 events,
                 _watcher: watcher,
             },
@@ -276,6 +288,7 @@ mod imp {
     pub(crate) fn scan(
         root: &Path,
         whole_volume: bool,
+        filesystem: &str,
         mode: Mode,
         excludes: &[PathBuf],
         mut emit: impl FnMut(EntryRecord) -> anyhow::Result<()>,
@@ -285,7 +298,36 @@ mod imp {
             .iter()
             .map(|x| std::fs::canonicalize(x).unwrap_or_else(|_| x.clone()))
             .collect();
-        let generation = start_watch(root, whole_volume, &excludes);
+        if crate::winids::real_ids(filesystem) {
+            if crate::winids::probe(root) {
+                tracing::info!(root = %root.display(), filesystem, "walking with the filesystem's own file ids");
+                let mut ids = crate::idcache::Ids::default();
+                // The Watch starts first; its id map is filled by the walk and handed over after.
+                let generation = start_watch(root, whole_volume, &excludes, None);
+                let (count, skipped) = crate::winids::walk(
+                    root,
+                    root,
+                    0,
+                    whole_volume,
+                    mode,
+                    &excludes,
+                    &mut ids,
+                    &mut emit,
+                )?;
+                if let Some(g) = generation
+                    && let Some(w) = watches().get_mut(root).filter(|w| w.generation == g)
+                {
+                    w.ids = Some(ids);
+                }
+                return Ok(Scanned {
+                    count,
+                    cursor: generation.map(super::encode_cursor).unwrap_or_default(),
+                    skipped,
+                });
+            }
+            tracing::info!(root = %root.display(), filesystem, "no usable file ids; using path-based ids");
+        }
+        let generation = start_watch(root, whole_volume, &excludes, None);
         let (count, skipped) = walk(root, root, whole_volume, mode, &excludes, &mut emit)?;
         Ok(Scanned {
             count,
@@ -325,6 +367,80 @@ mod imp {
         Some(order)
     }
 
+    /// Changes for reported paths when Local IDs are the filesystem's own: an existing path is
+    /// upserted with its id (a rename keeps it: a move), a vanished one deleted by the id last
+    /// seen at its Name.
+    fn id_changes(
+        root: &Path,
+        whole_volume: bool,
+        excludes: &[PathBuf],
+        ids: &mut crate::idcache::Ids,
+        paths: Vec<(PathBuf, bool)>,
+    ) -> Vec<Change> {
+        let mut out = Vec::new();
+        let mut dirs: HashMap<PathBuf, Option<u64>> = HashMap::new();
+        for (path, appeared) in paths {
+            if path == root
+                || !path.starts_with(root)
+                || excludes.iter().any(|x| path.starts_with(x))
+            {
+                continue;
+            }
+            let Some(dir) = path.parent() else {
+                continue;
+            };
+            let parent = *dirs
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| crate::winids::folder_id(root, dir, whole_volume));
+            let Some(parent) = parent else {
+                continue; // the parent is gone too: its own delete covers this Entry
+            };
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            let name: Vec<u8> = name.encode_wide().flat_map(u16::to_le_bytes).collect();
+            match crate::winids::record_at(&path, parent) {
+                Some((rec, descend, id)) => {
+                    if let Some(old) = ids.insert(parent, &name, id) {
+                        out.push(Change {
+                            kind: Some(change::Kind::DeleteLocalId(old)),
+                        });
+                    }
+                    out.push(Change {
+                        kind: Some(change::Kind::Upsert(rec)),
+                    });
+                    if appeared && descend {
+                        let mut emit = |r: EntryRecord| {
+                            out.push(Change {
+                                kind: Some(change::Kind::Upsert(r)),
+                            });
+                            Ok(())
+                        };
+                        let _ = crate::winids::walk(
+                            root,
+                            &path,
+                            parent,
+                            whole_volume,
+                            Mode::Active,
+                            excludes,
+                            ids,
+                            &mut emit,
+                        );
+                    }
+                }
+                None if !path.exists() => {
+                    if let Some(id) = ids.remove(parent, &name) {
+                        out.push(Change {
+                            kind: Some(change::Kind::DeleteLocalId(id)),
+                        });
+                    }
+                }
+                None => {} // unreadable now; the next Reconcile sees it
+            }
+        }
+        crate::idcache::settle(out)
+    }
+
     /// Changes since the Scan that started Watch `generation`, or `None` when they can't be
     /// told (another or no Watch, an overflow, or the Watch is due for its safety Reconcile).
     #[allow(clippy::unnecessary_wraps)] // same signature as the other Change Sources
@@ -332,9 +448,9 @@ mod imp {
         root: &Path,
         generation: u64,
     ) -> anyhow::Result<Option<(Vec<Change>, Vec<u8>)>> {
-        let (paths, whole_volume, excludes) = {
+        let (paths, whole_volume, excludes, ids) = {
             let mut all = watches();
-            let Some(w) = all.get(root).filter(|w| w.generation == generation) else {
+            let Some(w) = all.get_mut(root).filter(|w| w.generation == generation) else {
                 return Ok(None);
             };
             let paths = if w.started.elapsed() >= super::RECONCILE_EVERY {
@@ -346,8 +462,18 @@ mod imp {
                 all.remove(root);
                 return Ok(None);
             };
-            (paths, w.whole_volume, w.excludes.clone())
+            (paths, w.whole_volume, w.excludes.clone(), w.ids.take())
         };
+        if let Some(mut ids) = ids {
+            let changes = id_changes(root, whole_volume, &excludes, &mut ids, paths);
+            if let Some(w) = watches()
+                .get_mut(root)
+                .filter(|w| w.generation == generation)
+            {
+                w.ids = Some(ids);
+            }
+            return Ok(Some((changes, super::encode_cursor(generation))));
+        }
         let mut changes = Vec::new();
         for (path, appeared) in paths {
             if path == root || !path.starts_with(root) {
@@ -404,11 +530,12 @@ mod tests {
     }
 
     #[test]
-    fn journal_only_for_whole_ntfs_volumes_without_excludes() {
+    fn journal_only_for_whole_ntfs_and_refs_volumes_without_excludes() {
         assert!(use_journal("NTFS", true, false));
+        assert!(use_journal("ReFS", true, false));
         assert!(!use_journal("NTFS", false, false));
-        assert!(!use_journal("NTFS", true, true));
-        for fs in ["FAT32", "exFAT", "ReFS", "Btrfs", ""] {
+        assert!(!use_journal("ReFS", true, true));
+        for fs in ["FAT32", "exFAT", "Btrfs", ""] {
             assert!(!use_journal(fs, true, false), "{fs}");
         }
     }

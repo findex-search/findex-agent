@@ -3,12 +3,25 @@
 //! a Watch keeps following changes where the Change Source allows.
 
 pub mod archive;
+mod bitlocker;
+mod btrfs;
 mod client;
 mod conn;
 pub mod control;
 mod dirinfo;
 mod disk;
+mod fanotify;
+mod fscaps;
+mod idcache;
 pub mod ipc;
+#[cfg(target_os = "linux")]
+mod linbackend;
+#[cfg(target_os = "linux")]
+mod linrecover;
+#[cfg(target_os = "linux")]
+mod linsys;
+#[cfg(target_os = "linux")]
+mod linwatch;
 #[cfg(windows)]
 mod ntfs;
 pub mod pipe;
@@ -25,6 +38,7 @@ mod thumbs;
 mod usn;
 #[cfg(windows)]
 mod windisk;
+mod winids;
 #[cfg(windows)]
 mod winipc;
 #[cfg(any(windows, test))]
@@ -82,6 +96,10 @@ pub async fn sync(
     }
     let serve = &serve;
     let stay = watch || serve.resync.is_some();
+    #[cfg(target_os = "linux")]
+    if watch && let Source::Local { excludes } = &source {
+        linwatch::enable(state_dir, excludes);
+    }
     match (stay, source) {
         (true, Source::Local { excludes }) => {
             stay_connected(&st, roots, &excludes, mode, watch, serve).await

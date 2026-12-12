@@ -63,8 +63,204 @@ pub(crate) fn path_volume_id(path: &Path) -> u64 {
     (h & ((1 << 62) - 1)) | (1 << 62)
 }
 
+/// What an Entry's record needs from its metadata (std's and walkdir's types differ).
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Stat {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) kind: EntryKind,
+    size: u64,
+    mtime_ns: i64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    nlink: u64,
+}
+
+#[cfg(unix)]
+impl From<&std::fs::Metadata> for Stat {
+    fn from(m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        let ft = m.file_type();
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            kind: kind_of(ft.is_symlink(), ft.is_dir()),
+            size: m.size(),
+            mtime_ns: m
+                .mtime()
+                .saturating_mul(1_000_000_000)
+                .saturating_add(m.mtime_nsec()),
+            mode: m.mode(),
+            uid: m.uid(),
+            gid: m.gid(),
+            nlink: m.nlink(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl From<&walkdir::Metadata> for Stat {
+    fn from(m: &walkdir::Metadata) -> Self {
+        use walkdir::os::unix::MetadataExt as _;
+        let ft = m.file_type();
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            kind: kind_of(ft.is_symlink(), ft.is_dir()),
+            size: m.size(),
+            mtime_ns: m
+                .mtime()
+                .saturating_mul(1_000_000_000)
+                .saturating_add(m.mtime_nsec()),
+            mode: m.mode(),
+            uid: m.uid(),
+            gid: m.gid(),
+            nlink: m.nlink(),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kind_of(link: bool, dir: bool) -> EntryKind {
+    if link {
+        EntryKind::Link
+    } else if dir {
+        EntryKind::Folder
+    } else {
+        EntryKind::File
+    }
+}
+
+/// The record of one Entry. Inode 0 never names a file, and Local ID 0 is reserved for "no
+/// parent", so the inode is the Local ID.
+#[cfg(unix)]
+pub(crate) fn record(name: &[u8], st: &Stat, parent_local_id: u64) -> EntryRecord {
+    EntryRecord {
+        local_id: st.ino,
+        parent_local_id,
+        name: Some(RawName {
+            bytes: name.to_vec(),
+            encoding: if std::str::from_utf8(name).is_ok() {
+                NameEncoding::Utf8.into()
+            } else {
+                NameEncoding::PosixBytes.into()
+            },
+        }),
+        kind: st.kind.into(),
+        attributes: Some(Attributes {
+            size: (st.kind == EntryKind::File).then_some(st.size),
+            date_modified_ns: Some(st.mtime_ns),
+            mode: Some(st.mode),
+            uid: Some(st.uid),
+            gid: Some(st.gid),
+            link_count: u32::try_from(st.nlink).ok(),
+            ..Attributes::default()
+        }),
+    }
+}
+
+/// One Entry a walk visited, for a Watch to remember (Local IDs by Name, folders to watch).
+#[cfg(unix)]
+pub(crate) struct Visit<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) name: &'a [u8],
+    pub(crate) st: &'a Stat,
+    pub(crate) parent: u64,
+}
+
+/// Walks `from` (the Index Root `root` or a Folder below it whose parent Local ID is
+/// `from_parent`) on the filesystem `device`, calling `visit` and `emit` for every Entry except
+/// the `excludes` subtrees. Never follows links. Returns the Entries emitted and the unreadable
+/// ones skipped.
+///
+/// # Errors
+/// Fails if `from` can't be read, or `emit` fails; unreadable children are skipped.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn walk(
+    root: &Path,
+    from: &Path,
+    from_parent: u64,
+    device: u64,
+    mode: Mode,
+    excludes: &[std::path::PathBuf],
+    visit: &mut dyn FnMut(Visit<'_>),
+    emit: &mut dyn FnMut(EntryRecord) -> anyhow::Result<()>,
+) -> anyhow::Result<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut count = 0u64;
+    let mut skipped = 0u64;
+    let mut parents: std::collections::HashMap<std::path::PathBuf, u64> =
+        std::collections::HashMap::new();
+    for item in walkdir::WalkDir::new(from)
+        .follow_links(false)
+        .same_file_system(true)
+        .into_iter()
+        .filter_entry(|e| !excludes.iter().any(|x| e.path() == x))
+    {
+        let e = match item {
+            Ok(e) => e,
+            Err(err) if err.depth() == 0 => return Err(err.into()),
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        let Ok(meta) = e.metadata() else {
+            skipped += 1;
+            continue;
+        };
+        let st = Stat::from(&meta);
+        if st.dev != device {
+            continue;
+        }
+        let parent = if e.depth() == 0 {
+            from_parent
+        } else {
+            e.path()
+                .parent()
+                .and_then(|p| parents.get(p))
+                .copied()
+                .unwrap_or(0)
+        };
+        if st.kind == EntryKind::Folder {
+            parents.insert(e.path().to_path_buf(), st.ino);
+            if mode == Mode::Quiet {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // The Index Root appears under its own name; its parent path is announced as the Mount
+        // Point, so display paths come out as `<parent>/<root>/…`.
+        let name = if e.path() == root {
+            e.path().file_name().unwrap_or(e.path().as_os_str())
+        } else {
+            e.file_name()
+        };
+        visit(Visit {
+            path: e.path(),
+            name: name.as_bytes(),
+            st: &st,
+            parent,
+        });
+        emit(record(name.as_bytes(), &st, parent))?;
+        count += 1;
+        // Archives read as Folders (`--archives`).
+        if st.kind == EntryKind::File
+            && crate::archive::enabled()
+            && crate::archive::is_archive(name.as_bytes())
+        {
+            crate::archive::expand(e.path(), st.ino, emit)?;
+        }
+    }
+    Ok((count, skipped))
+}
+
 /// Walks `root`, calling `emit` for every Entry except the `excludes` subtrees. Doesn't cross
-/// into other filesystems and never follows links.
+/// into other filesystems and never follows links. On Linux with a Watch enabled the Watch
+/// starts **before** the walk, so nothing changing meanwhile is lost.
 ///
 /// # Errors
 /// Fails if `root` can't be read; unreadable children are skipped.
@@ -75,99 +271,25 @@ pub(crate) fn scan(
     excludes: &[std::path::PathBuf],
     mut emit: impl FnMut(EntryRecord) -> anyhow::Result<()>,
 ) -> anyhow::Result<Scanned> {
-    use std::os::unix::ffi::OsStrExt as _;
-    use walkdir::os::unix::MetadataExt as _;
-
+    #[cfg(target_os = "linux")]
+    if crate::linwatch::enabled() {
+        return crate::linwatch::scan(root, mode, excludes, &mut emit);
+    }
     let device = {
         use std::os::unix::fs::MetadataExt as _;
         std::fs::metadata(root)?.dev()
     };
-    let mut count = 0u64;
-    let mut skipped = 0u64;
-    let mut parents: std::collections::HashMap<std::path::PathBuf, u64> =
-        std::collections::HashMap::new();
-    for item in walkdir::WalkDir::new(root)
-        .follow_links(false)
-        .same_file_system(true)
-        .into_iter()
-        .filter_entry(|e| !excludes.iter().any(|x| e.path() == x))
-    {
-        let Ok(e) = item else {
-            skipped += 1;
-            continue;
-        };
-        let Ok(meta) = e.metadata() else {
-            skipped += 1;
-            continue;
-        };
-        if meta.dev() != device {
-            continue;
-        }
-        let ft = e.file_type();
-        let kind = if ft.is_symlink() {
-            EntryKind::Link
-        } else if ft.is_dir() {
-            EntryKind::Folder
-        } else {
-            EntryKind::File
-        };
-        // Inode 0 never names a file, and Local ID 0 is reserved for "no parent".
-        let local_id = meta.ino();
-        let parent_local_id = e
-            .path()
-            .parent()
-            .and_then(|p| parents.get(p))
-            .copied()
-            .unwrap_or(0);
-        if kind == EntryKind::Folder {
-            parents.insert(e.path().to_path_buf(), local_id);
-            if mode == Mode::Quiet {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        // The Index Root appears under its own name; its parent path is announced as the Mount
-        // Point, so display paths come out as `<parent>/<root>/…`.
-        let name = if e.depth() == 0 {
-            e.path().file_name().unwrap_or(e.path().as_os_str())
-        } else {
-            e.file_name()
-        };
-        let mtime_ns = meta
-            .mtime()
-            .saturating_mul(1_000_000_000)
-            .saturating_add(meta.mtime_nsec());
-        emit(EntryRecord {
-            local_id,
-            parent_local_id,
-            name: Some(RawName {
-                bytes: name.as_bytes().to_vec(),
-                encoding: if std::str::from_utf8(name.as_bytes()).is_ok() {
-                    NameEncoding::Utf8.into()
-                } else {
-                    NameEncoding::PosixBytes.into()
-                },
-            }),
-            kind: kind.into(),
-            attributes: Some(Attributes {
-                size: (kind == EntryKind::File).then(|| meta.size()),
-                date_modified_ns: Some(mtime_ns),
-                mode: Some(meta.mode()),
-                uid: Some(meta.uid()),
-                gid: Some(meta.gid()),
-                link_count: u32::try_from(meta.nlink()).ok(),
-                ..Attributes::default()
-            }),
-        })?;
-        count += 1;
-        // Archives read as Folders (`--archives`).
-        if kind == EntryKind::File
-            && crate::archive::enabled()
-            && crate::archive::is_archive(name.as_bytes())
-        {
-            crate::archive::expand(e.path(), local_id, &mut emit)?;
-        }
-    }
-    // A directory walk has no resumable Cursor.
+    let (count, skipped) = walk(
+        root,
+        root,
+        0,
+        device,
+        mode,
+        excludes,
+        &mut |_| {},
+        &mut emit,
+    )?;
+    // A plain directory walk has no resumable Cursor.
     Ok(Scanned {
         count,
         cursor: Vec::new(),
@@ -175,14 +297,19 @@ pub(crate) fn scan(
     })
 }
 
-/// Changes since `cursor`, or `None` when they can't be read (no journal, or a Gap): the caller
+/// Changes since `cursor`, or `None` when they can't be read (no Watch, or a Gap): the caller
 /// then runs a full Reconcile.
 #[cfg(unix)]
 #[allow(clippy::unnecessary_wraps)] // same signature as the Windows Change Source
 pub(crate) fn read_changes(
-    _root: &Path,
-    _cursor: &[u8],
+    root: &Path,
+    cursor: &[u8],
 ) -> anyhow::Result<Option<(Vec<Change>, Vec<u8>)>> {
+    #[cfg(target_os = "linux")]
+    if crate::linwatch::enabled() {
+        return crate::linwatch::read_changes(root, cursor);
+    }
+    let _ = (root, cursor);
     Ok(None)
 }
 
@@ -225,8 +352,10 @@ pub(crate) fn volume_of(root: &Path) -> anyhow::Result<u64> {
     Ok(crate::winwalk::folder_volume_id(info.serial, below))
 }
 
-/// Full Scan. A whole NTFS volume uses the fast path (below); every other root (FAT, exFAT,
-/// `ReFS`, Btrfs, a folder inside a volume, or excluded folders) a directory walk.
+/// Full Scan. A whole NTFS volume uses the fast path (below), a whole `ReFS` volume with an
+/// active USN journal a walk with its own file ids and the journal as Watch; every other root
+/// (FAT, exFAT, Btrfs, a folder inside a volume, or excluded folders) a directory walk with the
+/// `ReadDirectoryChangesW` Watch. Each step falls back to the next and logs why.
 #[cfg(windows)]
 pub(crate) fn scan(
     root: &Path,
@@ -237,15 +366,49 @@ pub(crate) fn scan(
     let (info, top) = place(root)?;
     if crate::winwalk::use_journal(&info.filesystem, top, !excludes.is_empty()) {
         let letter = letter(root)?;
-        match crate::ntfs::Volume::open(letter).and_then(|v| v.journal()) {
-            Ok(journal) => return scan_ntfs(letter, journal, mode, emit),
+        let refs = info.filesystem.eq_ignore_ascii_case("ReFS");
+        match crate::ntfs::Volume::open(letter).and_then(|v| v.journal().map(|j| (v, j))) {
+            Ok((_, journal)) if !refs => return scan_ntfs(letter, journal, mode, emit),
+            Ok((vol, journal)) => return scan_refs(root, &vol, journal, mode, emit),
             Err(e) => {
-                tracing::warn!(root = %root.display(), error = %e, "NTFS journal unavailable; walking folders instead");
+                tracing::warn!(root = %root.display(), filesystem = info.filesystem, error = %e, "USN journal unavailable; walking folders and watching with ReadDirectoryChangesW instead");
             }
         }
     }
     tracing::info!(root = %root.display(), filesystem = info.filesystem, "scanning by folder walk");
-    crate::winwalk::scan(root, top, mode, excludes, emit)
+    crate::winwalk::scan(root, top, &info.filesystem, mode, excludes, emit)
+}
+
+/// Full Scan of a whole `ReFS` volume whose USN journal is active: a walk with the volume's own
+/// 128-bit file ids (the ones the journal reports), the journal position taken **before** it.
+/// `FSCTL_ENUM_USN_DATA` is tried first and its answer logged: even where `ReFS` accepts it, it
+/// returns no sizes or times, which the walk's `FileIdExtdDirectoryInformation` already has, so
+/// the walk stays the Scan.
+#[cfg(windows)]
+fn scan_refs(
+    root: &Path,
+    vol: &crate::ntfs::Volume,
+    journal: crate::ntfs::Journal,
+    mode: Mode,
+    mut emit: impl FnMut(EntryRecord) -> anyhow::Result<()>,
+) -> anyhow::Result<Scanned> {
+    match vol.enum_probe() {
+        Ok(n) => {
+            tracing::info!(root = %root.display(), bytes = n, "ReFS answers FSCTL_ENUM_USN_DATA; scanning by walk (it has sizes and times)");
+        }
+        Err(e) => {
+            tracing::info!(root = %root.display(), error = %e, "ReFS refuses FSCTL_ENUM_USN_DATA; scanning by walk");
+        }
+    }
+    tracing::info!(root = %root.display(), "ReFS: watching through the USN journal");
+    let mut ids = crate::idcache::Ids::default();
+    let (count, skipped) =
+        crate::winids::walk(root, root, 0, true, mode, &[], &mut ids, &mut emit)?;
+    Ok(Scanned {
+        count,
+        cursor: crate::usn::encode_cursor(journal.id, journal.next_usn),
+        skipped,
+    })
 }
 
 /// Full Scan of an NTFS volume: walks every folder with `FileIdExtdDirectoryInfo`, which returns
@@ -312,8 +475,12 @@ fn scan_ntfs(
 /// Adds size, dates and the Link/cloud classification to a journal upsert by looking the file
 /// up by ID. A file deleted meanwhile keeps the plain record; its delete follows in the journal.
 #[cfg(windows)]
-fn enrich(hint: &crate::ntfs::Handle, r: &mut EntryRecord) {
-    let Ok(st) = crate::ntfs::stat_by_id(hint, r.local_id) else {
+fn enrich(hint: &crate::ntfs::Handle, r: &mut EntryRecord, id128: Option<u128>) {
+    let st = match id128 {
+        Some(id) => crate::ntfs::stat_by_id128(hint, id),
+        None => crate::ntfs::stat_by_id(hint, r.local_id),
+    };
+    let Ok(st) = st else {
         return;
     };
     let entry = crate::dirinfo::DirEntry {
@@ -346,10 +513,20 @@ pub(crate) fn read_changes(
         return Ok(None);
     };
     // A journal Cursor for a root that walks now (filesystem or root changed): start over.
-    match place(root) {
-        Ok((info, top)) if crate::winwalk::use_journal(&info.filesystem, top, false) => {}
+    let refs = match place(root) {
+        Ok((info, top)) if crate::winwalk::use_journal(&info.filesystem, top, false) => {
+            info.filesystem.eq_ignore_ascii_case("ReFS")
+        }
         _ => return Ok(None),
-    }
+    };
+    // NTFS: the root is MFT record 5. `ReFS`: its own id, read from the volume.
+    let root_kind = if refs {
+        let top = crate::ntfs::open_dir(&format!(r"\\?\{}:\", letter(root)?))?;
+        crate::usn::Root::Id(crate::usn::fold_id(crate::ntfs::file_id(&top)?))
+    } else {
+        crate::usn::Root::Ntfs
+    };
+    let mut wide: std::collections::HashMap<u64, u128> = std::collections::HashMap::new();
     let vol = crate::ntfs::Volume::open(letter(root)?)?;
     let journal = vol.journal()?;
     if journal.id != id || usn < journal.first_usn || usn > journal.next_usn {
@@ -369,7 +546,13 @@ pub(crate) fn read_changes(
         if !complete {
             return Ok(None);
         }
-        for c in records.iter().filter_map(crate::usn::to_change) {
+        if refs {
+            wide.extend(records.iter().map(|r| (r.frn, r.id)));
+        }
+        for c in records
+            .iter()
+            .filter_map(|r| crate::usn::to_change(r, root_kind))
+        {
             let key = match &c.kind {
                 Some(change::Kind::Upsert(r)) => r.local_id,
                 Some(change::Kind::DeleteLocalId(id)) => *id,
@@ -390,7 +573,8 @@ pub(crate) fn read_changes(
     if let Ok(hint) = crate::ntfs::open_dir(&format!(r"\\?\{}:\", letter(root)?)) {
         for c in &mut changes {
             if let Some(change::Kind::Upsert(r)) = &mut c.kind {
-                enrich(&hint, r);
+                let id128 = refs.then(|| wide.get(&r.local_id).copied()).flatten();
+                enrich(&hint, r, id128);
             }
         }
     }
