@@ -22,6 +22,21 @@ pub(crate) fn info(root: &Path) -> (Props, String) {
     }
 }
 
+/// `volume.display_name` for a Windows Index Root: `WinData (G:)` when the root is the whole
+/// volume `G:\` and it has a label, else nothing (clients then show the root). `root` is the
+/// Index Root as shown, `top` the volume's mount path (`G:\`).
+#[cfg(any(windows, test))]
+pub(crate) fn display_name(root: &str, top: &str, label: Option<&str>) -> Option<String> {
+    let letter = top
+        .strip_suffix('\\')
+        .filter(|l| l.len() == 2 && l.ends_with(':') && l.as_bytes()[0].is_ascii_alphabetic())?;
+    if !root.trim_end_matches('\\').eq_ignore_ascii_case(letter) {
+        return None;
+    }
+    let label = label.map(str::trim).filter(|l| !l.is_empty())?;
+    Some(format!("{label} ({})", letter.to_ascii_uppercase()))
+}
+
 #[cfg(unix)]
 /// One line of `/proc/self/mountinfo` that matters here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +169,22 @@ pub(crate) fn unraid_member(device: &str, mdstat: &str) -> Option<String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_name_is_label_and_letter_for_whole_volumes() {
+        assert_eq!(
+            display_name(r"G:\", r"G:\", Some("WinData")).as_deref(),
+            Some("WinData (G:)")
+        );
+        assert_eq!(
+            display_name("g:", r"G:\", Some(" Games ")).as_deref(),
+            Some("Games (G:)")
+        );
+        assert_eq!(display_name(r"G:\", r"G:\", None), None);
+        assert_eq!(display_name(r"G:\", r"G:\", Some("")), None);
+        assert_eq!(display_name(r"G:\Users", r"G:\", Some("WinData")), None);
+        assert_eq!(display_name(r"C:\mnt\x\", r"C:\mnt\x\", Some("Data")), None);
+    }
 
     #[cfg(unix)]
     #[test]

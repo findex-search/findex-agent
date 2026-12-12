@@ -63,7 +63,7 @@ impl Props {
     }
 
     /// The text value of `key`, if it's text.
-    #[cfg(test)]
+    #[cfg(any(windows, test))]
     pub(crate) fn get_text(&self, key: &str) -> Option<&str> {
         match self.0.get(key)?.kind.as_ref()? {
             Kind::Text(t) => Some(t),

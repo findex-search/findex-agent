@@ -127,6 +127,9 @@ pub(crate) fn info(root: &Path) -> (Props, String) {
     }
     capacity(&mut p, &top);
     let fs_name = volume_information(&mut p, &top, top_len);
+    if let Some(name) = crate::disk::display_name(&shown, &top_str, p.get_text("partition.label")) {
+        p.text("volume.display_name", &name);
+    }
     // The volume's device (`\\.\C:`) answers the partition, filesystem and storage queries.
     let volume_dev = format!(r"\\.\{}", top_str.trim_end_matches('\\'));
     let Ok(h) = open_device(&volume_dev) else {
