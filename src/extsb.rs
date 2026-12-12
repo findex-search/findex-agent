@@ -178,7 +178,7 @@ pub(crate) fn ext4(p: &mut Props, sb: &[u8]) {
 }
 
 /// A UUID stored as 16 big-endian bytes (ext, btrfs), lowercase and dashed.
-fn guid_at_be(b: &[u8], at: usize) -> Option<String> {
+pub(crate) fn guid_at_be(b: &[u8], at: usize) -> Option<String> {
     let g = b.get(at..at + 16)?;
     if g.iter().all(|&x| x == 0) {
         return None;

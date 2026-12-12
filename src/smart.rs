@@ -139,7 +139,14 @@ fn self_test(p: &mut Props, v: &Value) {
             p.uint("smart.self_test.last_power_on_hours", h);
         }
     }
+    // A self-test log without rows: the disk has never run one.
+    if !p.has("smart.self_test.last_result") && (ata.is_object() || nvme.is_object()) {
+        p.text("smart.self_test.last_result", NEVER_RUN);
+    }
 }
+
+/// `smart.self_test.last_result` of a disk whose self-test log is empty.
+const NEVER_RUN: &str = "Never run";
 
 /// `Extended offline: Aborted by host` from a self-test log row's type and status.
 fn test_result(kind: &Value, status: &Value) -> String {
@@ -301,6 +308,20 @@ fn nvme_log(p: &mut Props, log: &Value) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn empty_self_test_log_is_never_run() -> anyhow::Result<()> {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"nvme_self_test_log":{"current_self_test_operation":{"value":0}}}"#,
+        )?;
+        let mut p = crate::props::Props::default();
+        super::self_test(&mut p, &v);
+        assert_eq!(
+            p.get_text("smart.self_test.last_result"),
+            Some(super::NEVER_RUN)
+        );
+        Ok(())
+    }
+
     use findex_proto::v1::property_value::Kind;
 
     use super::*;

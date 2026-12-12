@@ -74,6 +74,8 @@ pub(crate) fn open_by_handle(
 const BTRFS_IOC_TREE_SEARCH_V2: u32 = 0xC070_9411;
 /// `_IOWR(BTRFS_IOCTL_MAGIC, 18, struct btrfs_ioctl_ino_lookup_args)` (4096 bytes).
 const BTRFS_IOC_INO_LOOKUP: u32 = 0xD000_9412;
+/// `_IOWR(BTRFS_IOCTL_MAGIC, 30, struct btrfs_ioctl_dev_info_args)` (4096 bytes).
+const BTRFS_IOC_DEV_INFO: u32 = 0xD000_941E;
 /// `_IOR(BTRFS_IOCTL_MAGIC, 31, struct btrfs_ioctl_fs_info_args)` (1024 bytes).
 const BTRFS_IOC_FS_INFO: u32 = 0x8400_941F;
 
@@ -143,6 +145,35 @@ pub(crate) fn btrfs_fs_info(fd: BorrowedFd<'_>) -> io::Result<([u8; 16], u64)> {
     fsid[..8].copy_from_slice(&arg[2].to_ne_bytes());
     fsid[8..].copy_from_slice(&arg[3].to_ne_bytes());
     Ok((fsid, arg[7])) // `generation` @56
+}
+
+/// One btrfs member as `BTRFS_IOC_DEV_INFO` reports it.
+pub(crate) struct BtrfsDevInfo {
+    pub(crate) uuid: [u8; 16],
+    pub(crate) bytes_used: u64,
+    pub(crate) total_bytes: u64,
+    /// The member's block device (`/dev/sdb1`); empty when the kernel has none (missing).
+    pub(crate) path: String,
+}
+
+/// `BTRFS_IOC_DEV_INFO` for member `devid` of the filesystem `fd` is on: `devid` @0, `uuid` @8,
+/// `bytes_used` @24, `total_bytes` @32, `path` @3072 (NUL-terminated). Needs no privileges and
+/// no access to the member's block device.
+pub(crate) fn btrfs_dev_info(fd: BorrowedFd<'_>, devid: u64) -> io::Result<BtrfsDevInfo> {
+    let mut arg = vec![0u64; 4096 / 8];
+    arg[0] = devid;
+    ioctl(fd, BTRFS_IOC_DEV_INFO, &mut arg)?;
+    let bytes: Vec<u8> = arg.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    let mut uuid = [0u8; 16];
+    uuid.copy_from_slice(&bytes[8..24]);
+    let path = &bytes[3072..];
+    let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+    Ok(BtrfsDevInfo {
+        uuid,
+        bytes_used: arg[3],
+        total_bytes: arg[4],
+        path: String::from_utf8_lossy(&path[..end]).into_owned(),
+    })
 }
 
 /// `name_to_handle_at(AT_FDCWD, path, …)`: the file handle of `path` as `(type, bytes)`.

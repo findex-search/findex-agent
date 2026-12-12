@@ -10,12 +10,13 @@ use std::ffi::c_void;
 use std::io;
 use std::path::Path;
 
+use windows_sys::Wdk::Storage::FileSystem::NtFsControlFile;
 use windows_sys::Win32::Foundation::{GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetDiskFreeSpaceW,
     GetVolumeInformationW, GetVolumePathNameW, OPEN_EXISTING,
 };
-use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::{
     FSCTL_GET_NTFS_VOLUME_DATA, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_PARTITION_INFO_EX,
     IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
@@ -66,6 +67,42 @@ fn device_ioctl<I>(
         return Err(io::Error::last_os_error());
     }
     Ok(returned as usize)
+}
+
+/// One `NtFsControlFile` call on `handle` without input: a file system control request, which
+/// `DeviceIoControl` would send as a device request for codes whose device type is not
+/// `FILE_DEVICE_FILE_SYSTEM` (`WinBtrfs` then answers `ERROR_INVALID_FUNCTION`). Returns the
+/// bytes written to `out`, or all of `out` when the driver doesn't say (`METHOD_OUT_DIRECT`).
+fn fs_control(handle: HANDLE, code: u32, out: &mut [u8]) -> io::Result<usize> {
+    let out_len =
+        u32::try_from(out.len()).map_err(|_| io::Error::other("fsctl buffer too large"))?;
+    out.fill(0);
+    // SAFETY: an all-zero `IO_STATUS_BLOCK` is a valid value (plain integers and a union of them).
+    let mut iosb: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is open for the duration of the call; there is no event, APC or input;
+    // `iosb` and `out` (writable, `out_len` bytes) are live; without an event or overlapped I/O
+    // on a synchronous handle the call completes before returning, so no pointer outlives it.
+    let status = unsafe {
+        NtFsControlFile(
+            handle,
+            std::ptr::null_mut(),
+            None,
+            std::ptr::null(),
+            &raw mut iosb,
+            code,
+            std::ptr::null(),
+            0,
+            out.as_mut_ptr().cast::<c_void>(),
+            out_len,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::other(format!("NTSTATUS {status:#010x}")));
+    }
+    Ok(match iosb.Information {
+        0 => out.len(),
+        n => n.min(out.len()),
+    })
 }
 
 /// Opens a volume or disk device (`\\.\C:`, `\\.\PhysicalDrive0`) for property queries only,
@@ -169,7 +206,8 @@ pub(crate) fn info(root: &Path) -> (Props, String) {
 
 /// `WinBtrfs` private FSCTLs: `CTL_CODE(FILE_DEVICE_UNKNOWN, fn, METHOD_OUT_DIRECT,
 /// FILE_ANY_ACCESS)` with fn 0x82e (devices), 0x82f (usage) and 0x838 (UUID), sent to the
-/// volume's top folder. Layouts are parsed in `winstorage`.
+/// volume's top folder through `NtFsControlFile` (as its shell extension does). Layouts are
+/// parsed in `winstorage`.
 const FSCTL_BTRFS_GET_DEVICES: u32 = 0x0022_20BA;
 const FSCTL_BTRFS_GET_USAGE: u32 = 0x0022_20BE;
 const FSCTL_BTRFS_GET_UUID: u32 = 0x0022_20E2;
@@ -181,13 +219,13 @@ fn winbtrfs(p: &mut Props, top: &str, buf: &mut Vec<u8>) {
         return;
     };
     buf.resize(64 * 1024, 0);
-    if let Ok(n) = device_ioctl::<u8>(dir.0, FSCTL_BTRFS_GET_DEVICES, None, buf) {
+    if let Ok(n) = fs_control(dir.0, FSCTL_BTRFS_GET_DEVICES, buf) {
         parse::btrfs_devices(p, &buf[..n]);
     }
-    if let Ok(n) = device_ioctl::<u8>(dir.0, FSCTL_BTRFS_GET_USAGE, None, buf) {
+    if let Ok(n) = fs_control(dir.0, FSCTL_BTRFS_GET_USAGE, buf) {
         parse::btrfs_usage(p, &buf[..n]);
     }
-    if let Ok(n) = device_ioctl::<u8>(dir.0, FSCTL_BTRFS_GET_UUID, None, buf) {
+    if let Ok(n) = fs_control(dir.0, FSCTL_BTRFS_GET_UUID, buf) {
         parse::btrfs_uuid(p, &buf[..n]);
     }
 }

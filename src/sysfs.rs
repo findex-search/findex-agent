@@ -298,8 +298,14 @@ fn btrfs(p: &mut Props, m: &Mount) {
         .flatten()
         .collect();
     p.uint("fs.btrfs.devices_count", devices.len() as u64);
+    #[cfg(target_os = "linux")]
+    let top = fs::File::open(&m.target).ok();
     for d in devices {
         let id = d.file_name().to_string_lossy().into_owned();
+        #[cfg(target_os = "linux")]
+        if let Some(top) = &top {
+            btrfs_dev_info(p, top, &id);
+        }
         for line in read(d.path().join("error_stats")).lines() {
             if let Some((name, n)) = line.split_once(' ')
                 && let Ok(n) = n.trim().parse::<u64>()
@@ -309,6 +315,36 @@ fn btrfs(p: &mut Props, m: &Mount) {
                 p.uint(&format!("fs.btrfs.device.{id}.{name}_count"), n);
             }
         }
+    }
+}
+
+/// Size, use, UUID and block device of btrfs member `id` from `BTRFS_IOC_DEV_INFO`, for members
+/// whose superblock couldn't be read (no raw access, or a member not passed into a container).
+#[cfg(target_os = "linux")]
+fn btrfs_dev_info(p: &mut Props, top: &fs::File, id: &str) {
+    use std::os::fd::AsFd as _;
+    let key = |k: &str| format!("fs.btrfs.device.{id}.{k}");
+    if p.has(&key("size_bytes")) && p.has(&key("name")) {
+        return;
+    }
+    let Some(info) = id
+        .parse()
+        .ok()
+        .and_then(|devid| crate::linsys::btrfs_dev_info(top.as_fd(), devid).ok())
+    else {
+        return;
+    };
+    if !p.has(&key("size_bytes")) {
+        p.uint(&key("size_bytes"), info.total_bytes);
+        p.uint(&key("used_bytes"), info.bytes_used);
+    }
+    if !p.has(&key("uuid"))
+        && let Some(u) = crate::extsb::guid_at_be(&info.uuid, 0)
+    {
+        p.text(&key("uuid"), &u);
+    }
+    if !p.has(&key("name")) && !info.path.is_empty() {
+        p.text(&key("name"), &info.path);
     }
 }
 
