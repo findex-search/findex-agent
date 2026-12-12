@@ -114,7 +114,12 @@ fn superblocks(p: &mut Props, m: &Mount) {
                 let sb =
                     extsb::read_at(&dev, extsb::BTRFS_OFFSET, extsb::BTRFS_LEN).or_else(|| {
                         // The mounted device itself may be readable only through the whole disk.
-                        let same = fs::canonicalize(&dev).ok() == fs::canonicalize(&m.source).ok();
+                        // Two paths that both fail to resolve (in a container) aren't the same.
+                        let same = dev == m.source
+                            || matches!(
+                                (fs::canonicalize(&dev), fs::canonicalize(&m.source)),
+                                (Ok(a), Ok(b)) if a == b
+                            );
                         same.then(|| {
                             extsb::read_fs(p, &m.source, extsb::BTRFS_OFFSET, extsb::BTRFS_LEN)
                         })?
