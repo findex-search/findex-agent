@@ -245,6 +245,131 @@ pub(crate) fn fs_flags(p: &mut Props, flags: u32) {
     }
 }
 
+/// `WinBtrfs` `FSCTL_BTRFS_GET_DEVICES`: chained `btrfs_device` entries (`next_entry` @0,
+/// `dev_id` @8, `size` @16, `readonly` @32, `missing` @36, `stats[5]` @48, `namelen` @88,
+/// UTF-16 `name` @90). Keys match the Linux ones (`fs.btrfs.device.<id>.*`).
+pub(crate) fn btrfs_devices(p: &mut Props, b: &[u8]) {
+    const COUNTERS: [&str; 5] = ["write", "read", "flush", "corruption", "generation"];
+    let mut at = 0usize;
+    let mut count = 0u64;
+    while let Some(rec) = b.get(at..) {
+        let (Some(next), Some(id)) = (u32_at(rec, 0), u64_at(rec, 8)) else {
+            break;
+        };
+        count += 1;
+        let key = |k: &str| format!("fs.btrfs.device.{id}.{k}");
+        if let Some(n) = u64_at(rec, 16) {
+            p.uint(&key("size_bytes"), n);
+        }
+        if let Some(ro) = u32_at(rec, 32) {
+            p.flag(&key("read_only"), ro != 0);
+        }
+        if let Some(m) = u32_at(rec, 36) {
+            p.flag(&key("missing"), m != 0);
+        }
+        for (i, name) in COUNTERS.iter().enumerate() {
+            if let Some(n) = u64_at(rec, 48 + i * 8) {
+                p.uint(&key(&format!("{name}_errors_count")), n);
+            }
+        }
+        let len = u16_at(rec, 88).map_or(0, usize::from);
+        if let Some(raw) = rec.get(90..90 + len) {
+            let units: Vec<u16> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            p.text(&key("name"), &utf16(&units));
+        }
+        if next == 0 {
+            break;
+        }
+        at += next as usize;
+    }
+    if count > 0 {
+        p.uint("fs.btrfs.devices_count", count);
+    }
+}
+
+/// The RAID profile named by a btrfs block group type.
+fn btrfs_profile(flags: u64) -> &'static str {
+    [
+        (0x8, "raid0"),
+        (0x10, "raid1"),
+        (0x20, "dup"),
+        (0x40, "raid10"),
+        (0x80, "raid5"),
+        (0x100, "raid6"),
+        (0x200, "raid1c3"),
+        (0x400, "raid1c4"),
+    ]
+    .iter()
+    .find(|(bit, _)| flags & bit != 0)
+    .map_or("single", |(_, name)| name)
+}
+
+/// `WinBtrfs` `FSCTL_BTRFS_GET_USAGE`: chained `btrfs_usage` entries (`next_entry` @0, `type`
+/// @8, `size` @16, `used` @24, `num_devices` @32). Same keys as Linux:
+/// `fs.btrfs.{data,metadata,system}_{profile,used_bytes,allocated_bytes}`.
+pub(crate) fn btrfs_usage(p: &mut Props, b: &[u8]) {
+    let mut per_kind: std::collections::BTreeMap<&str, (Vec<&str>, u64, u64)> =
+        std::collections::BTreeMap::new();
+    let mut at = 0usize;
+    while let Some(rec) = b.get(at..) {
+        let (Some(next), Some(ty), Some(size), Some(used)) = (
+            u32_at(rec, 0),
+            u64_at(rec, 8),
+            u64_at(rec, 16),
+            u64_at(rec, 24),
+        ) else {
+            break;
+        };
+        for (bit, kind) in [(1u64, "data"), (2, "system"), (4, "metadata")] {
+            if ty & bit != 0 {
+                let e = per_kind.entry(kind).or_default();
+                let profile = btrfs_profile(ty);
+                if !e.0.contains(&profile) {
+                    e.0.push(profile);
+                }
+                e.1 += used;
+                e.2 += size;
+            }
+        }
+        if next == 0 {
+            break;
+        }
+        at += next as usize;
+    }
+    for (kind, (profiles, used, size)) in per_kind {
+        p.text(&format!("fs.btrfs.{kind}_profile"), &profiles.join(","));
+        p.uint(&format!("fs.btrfs.{kind}_used_bytes"), used);
+        p.uint(&format!("fs.btrfs.{kind}_allocated_bytes"), size);
+    }
+}
+
+/// `WinBtrfs` `FSCTL_BTRFS_GET_UUID`: the filesystem UUID (16 raw bytes) as `fs.uuid`, printed
+/// the way Linux does (`xxxxxxxx-xxxx-…`, bytes in order).
+pub(crate) fn btrfs_uuid(p: &mut Props, b: &[u8]) {
+    let Some(u) = b.get(..16) else { return };
+    let hex: String = u.iter().fold(String::new(), |mut h, x| {
+        use std::fmt::Write as _;
+        let _ = write!(h, "{x:02x}");
+        h
+    });
+    p.text(
+        "fs.uuid",
+        &format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        ),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use findex_proto::v1::property_value::Kind;
@@ -324,5 +449,58 @@ mod tests {
         assert_eq!(p.get_text("disk.model"), Some("Example X"));
         assert_eq!(p.get_text("disk.bus"), Some("nvme"));
         assert!(!p.has("disk.serial"));
+    }
+
+    #[test]
+    fn winbtrfs_devices_usage_and_uuid() {
+        let mut dev = vec![0u8; 96];
+        dev[0..4].copy_from_slice(&96u32.to_le_bytes());
+        dev[8..16].copy_from_slice(&1u64.to_le_bytes());
+        dev[16..24].copy_from_slice(&(1u64 << 40).to_le_bytes());
+        dev[56..64].copy_from_slice(&3u64.to_le_bytes()); // read errors
+        dev[88..90].copy_from_slice(&4u16.to_le_bytes());
+        dev[90..94].copy_from_slice(&[b'D', 0, b'1', 0]);
+        let mut second = vec![0u8; 96];
+        second[8..16].copy_from_slice(&2u64.to_le_bytes());
+        second[36] = 1; // missing
+        dev.extend(second);
+        let mut p = Props::default();
+        btrfs_devices(&mut p, &dev);
+        assert_eq!(p.get_int("fs.btrfs.devices_count"), Some(2));
+        assert_eq!(p.get_int("fs.btrfs.device.1.size_bytes"), Some(1 << 40));
+        assert_eq!(p.get_int("fs.btrfs.device.1.read_errors_count"), Some(3));
+        assert_eq!(p.get_int("fs.btrfs.device.1.write_errors_count"), Some(0));
+        assert_eq!(p.get_text("fs.btrfs.device.1.name"), Some("D1"));
+        assert!(matches!(
+            p.get("fs.btrfs.device.2.missing").cloned(),
+            Some(Kind::Flag(true))
+        ));
+
+        let entry = |next: u32, ty: u64, size: u64, used: u64| {
+            let mut e = vec![0u8; 56];
+            e[0..4].copy_from_slice(&next.to_le_bytes());
+            e[8..16].copy_from_slice(&ty.to_le_bytes());
+            e[16..24].copy_from_slice(&size.to_le_bytes());
+            e[24..32].copy_from_slice(&used.to_le_bytes());
+            e
+        };
+        let mut u = entry(56, 1, 100, 60); // data, single
+        u.extend(entry(56, 4 | 0x20, 10, 4)); // metadata, dup
+        u.extend(entry(0, 2 | 0x10, 2, 1)); // system, raid1
+        let mut p = Props::default();
+        btrfs_usage(&mut p, &u);
+        assert_eq!(p.get_text("fs.btrfs.data_profile"), Some("single"));
+        assert_eq!(p.get_text("fs.btrfs.metadata_profile"), Some("dup"));
+        assert_eq!(p.get_text("fs.btrfs.system_profile"), Some("raid1"));
+        assert_eq!(p.get_int("fs.btrfs.data_used_bytes"), Some(60));
+        assert_eq!(p.get_int("fs.btrfs.metadata_allocated_bytes"), Some(10));
+
+        let mut p = Props::default();
+        btrfs_uuid(&mut p, &(0u8..16).collect::<Vec<_>>());
+        assert_eq!(
+            p.get_text("fs.uuid"),
+            Some("00010203-0405-0607-0809-0a0b0c0d0e0f")
+        );
+        btrfs_uuid(&mut Props::default(), &[1, 2]);
     }
 }

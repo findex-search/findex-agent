@@ -124,6 +124,7 @@ pub(crate) fn info(root: &Path) -> (Props, String) {
     let top_str = parse::utf16(&top);
     if top_str.len() == 3 && top_str.ends_with(":\\") {
         p.text("partition.letter", &top_str[..2]);
+        crate::bitlocker::fill(&mut p, &top_str[..2]);
     }
     capacity(&mut p, &top);
     let fs_name = volume_information(&mut p, &top, top_len);
@@ -145,6 +146,9 @@ pub(crate) fn info(root: &Path) -> (Props, String) {
     {
         parse::ntfs_volume_data(&mut p, &buf[..n]);
     }
+    if fs_name == "btrfs" {
+        winbtrfs(&mut p, &top_str, &mut buf);
+    }
     storage(&mut p, h.0, &mut buf);
     if let Ok(n) = device_ioctl::<u8>(h.0, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, None, &mut buf)
         && let Some(disk) = parse::disk_extents(&mut p, &buf[..n])
@@ -159,6 +163,31 @@ pub(crate) fn info(root: &Path) -> (Props, String) {
         crate::smart::fill(&mut p, &format!("/dev/pd{disk}"));
     }
     (p, fs_name)
+}
+
+/// `WinBtrfs` private FSCTLs: `CTL_CODE(FILE_DEVICE_UNKNOWN, fn, METHOD_OUT_DIRECT,
+/// FILE_ANY_ACCESS)` with fn 0x82e (devices), 0x82f (usage) and 0x838 (UUID), sent to the
+/// volume's top folder. Layouts are parsed in `winstorage`.
+const FSCTL_BTRFS_GET_DEVICES: u32 = 0x0022_20BA;
+const FSCTL_BTRFS_GET_USAGE: u32 = 0x0022_20BE;
+const FSCTL_BTRFS_GET_UUID: u32 = 0x0022_20E2;
+
+/// Devices, space per block group type and the UUID of a `WinBtrfs` volume, with the keys the
+/// Linux Agent reports from sysfs.
+fn winbtrfs(p: &mut Props, top: &str, buf: &mut Vec<u8>) {
+    let Ok(dir) = crate::ntfs::open_dir(top) else {
+        return;
+    };
+    buf.resize(64 * 1024, 0);
+    if let Ok(n) = device_ioctl::<u8>(dir.0, FSCTL_BTRFS_GET_DEVICES, None, buf) {
+        parse::btrfs_devices(p, &buf[..n]);
+    }
+    if let Ok(n) = device_ioctl::<u8>(dir.0, FSCTL_BTRFS_GET_USAGE, None, buf) {
+        parse::btrfs_usage(p, &buf[..n]);
+    }
+    if let Ok(n) = device_ioctl::<u8>(dir.0, FSCTL_BTRFS_GET_UUID, None, buf) {
+        parse::btrfs_uuid(p, &buf[..n]);
+    }
 }
 
 /// Size, free space and cluster size of the volume at `top` (a NUL-terminated root path).

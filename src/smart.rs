@@ -196,6 +196,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn device_without_smart_adds_no_smart_keys() -> anyhow::Result<()> {
+        let v: Value = serde_json::from_str(
+            r#"{"smartctl":{"exit_status":4,"messages":[{"string":"/dev/sda: Unknown USB bridge [0x0781:0x5581 (0x100)]\nPlease specify device type with the -d option.","severity":"error"}]},
+                "device":{"name":"/dev/sda","type":"scsi"},"smart_support":{"available":false}}"#,
+        )?;
+        let mut p = Props::default();
+        p.text("disk.model", "Ultra");
+        apply(&mut p, &v);
+        assert_eq!(p.get_text("disk.model"), Some("Ultra"));
+        assert!(!p.has("smart.passed") && !p.has("smart.power_on_hours"));
+        Ok(())
+    }
+
+    #[test]
     fn ata_report_lists_every_attribute() -> anyhow::Result<()> {
         let ata: Value = serde_json::from_str(
             r#"{"model_name":"Example SSD 480GB","serial_number":"EX0001","firmware_version":"1.0",

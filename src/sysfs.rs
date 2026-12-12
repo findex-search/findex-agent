@@ -408,8 +408,48 @@ fn mmc(p: &mut Props, device: &Path) {
             p.int(key, n);
         }
     }
-    p.text("disk.mmc.manufactured", &read(device.join("date")));
+    let date = read(device.join("date"));
+    p.text("disk.mmc.manufactured", &date);
+    if let Some(secs) = month_start(&date) {
+        p.time_secs("disk.manufactured_at", secs);
+    }
     p.text("disk.mmc.cid", &read(device.join("cid")));
+    p.text("disk.mmc.type", &read(device.join("type")));
+    p.text("disk.mmc.hardware_revision", &read(device.join("hwrev")));
+    // eMMC wear: `life_time` holds two estimates (type A, type B) in 10 % steps (0x01 = 0-10 %
+    // used … 0x0B = exceeded); `pre_eol_info` 1 normal, 2 warning, 3 urgent.
+    let life = read(device.join("life_time"));
+    let mut est = life
+        .split_whitespace()
+        .filter_map(|h| i64::from_str_radix(h.trim_start_matches("0x"), 16).ok());
+    if let Some(a) = est.next() {
+        p.int("disk.mmc.life_time_a", a);
+    }
+    if let Some(b) = est.next() {
+        p.int("disk.mmc.life_time_b", b);
+    }
+    if let Ok(n) = i64::from_str_radix(
+        read(device.join("pre_eol_info")).trim_start_matches("0x"),
+        16,
+    ) {
+        p.int("disk.mmc.pre_eol_info", n);
+    }
+}
+
+/// The first second (UTC) of the month in an MMC date such as `03/2021`.
+fn month_start(date: &str) -> Option<i64> {
+    let (m, y) = date.trim().split_once('/')?;
+    let (m, y): (i64, i64) = (m.parse().ok()?, y.parse().ok()?);
+    if !(1..=12).contains(&m) || !(1970..=9999).contains(&y) {
+        return None;
+    }
+    // Days from 1970-01-01 to the first of the month (civil calendar, Howard Hinnant's method).
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some((era * 146_097 + doe - 719_468) * 86_400)
 }
 
 /// Drive temperature from the kernel's hwmon (`NVMe`, or SATA with `drivetemp`), in millidegrees.
@@ -430,6 +470,15 @@ fn temperature(p: &mut Props, device: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mmc_dates_are_month_starts() {
+        assert_eq!(month_start("01/1970"), Some(0));
+        assert_eq!(month_start("03/2021"), Some(1_614_556_800));
+        assert_eq!(month_start("12/2024"), Some(1_733_011_200));
+        assert_eq!(month_start("13/2021"), None);
+        assert_eq!(month_start("junk"), None);
+    }
 
     #[test]
     fn hex_escapes_in_labels() {
