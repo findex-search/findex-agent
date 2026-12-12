@@ -49,6 +49,31 @@ impl std::fmt::Display for Fatal {
 
 impl std::error::Error for Fatal {}
 
+/// The session side of a Reconcile went away while the Scan was handing over a Batch.
+#[derive(Debug)]
+struct ScanSendFailed;
+
+impl std::fmt::Display for ScanSendFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sync task stopped")
+    }
+}
+
+impl std::error::Error for ScanSendFailed {}
+
+/// A Scan that couldn't read its Index Root at all. The Reconcile was closed as incomplete, so
+/// the session can go on with the other roots.
+#[derive(Debug)]
+struct ScanFailed(String);
+
+impl std::fmt::Display for ScanFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ScanFailed {}
+
 async fn recv_raw(ws: &mut Ws) -> anyhow::Result<server_message::Body> {
     loop {
         let frame = tokio::time::timeout(RECV_TIMEOUT, ws.next())
@@ -233,12 +258,12 @@ async fn reconcile(
             buf.push(rec);
             if buf.len() == BATCH_SIZE {
                 tx.blocking_send(std::mem::take(&mut buf))
-                    .context("sync task stopped")?;
+                    .map_err(|_| ScanSendFailed)?;
             }
             Ok(())
         })?;
         if !buf.is_empty() {
-            tx.blocking_send(buf).context("sync task stopped")?;
+            tx.blocking_send(buf).map_err(|_| ScanSendFailed)?;
         }
         anyhow::Ok(out)
     });
@@ -262,7 +287,21 @@ async fn reconcile(
         *seq += 1;
         send_batch(conn, volume_id, *seq, changes, Vec::new()).await?;
     }
-    let scanned = scan_task.await??;
+    let scanned = match scan_task.await? {
+        Ok(s) => s,
+        Err(e) if e.downcast_ref::<ScanSendFailed>().is_none() => {
+            // The root itself is unreadable: close the Reconcile as incomplete (the Server keeps
+            // what it has) and let the caller skip this root.
+            conn.send(agent_message::Body::ReconcileEnd(ReconcileEnd {
+                volume_id,
+                epoch,
+                complete: false,
+            }))
+            .await?;
+            return Err(ScanFailed(format!("{}: {e:#}", root.display())).into());
+        }
+        Err(e) => return Err(e),
+    };
     if scanned.skipped > 0 {
         tracing::warn!(
             skipped = scanned.skipped,
@@ -443,8 +482,24 @@ pub(crate) async fn sync_root(
     };
     phase(crate::control::Phase::Syncing);
     let mut synced = 0;
-    for r in &mut vols {
-        synced += catch_up(&mut conn, r, &mut source, mode).await?;
+    let several = vols.len() > 1;
+    let mut i = 0;
+    while i < vols.len() {
+        match catch_up(&mut conn, &mut vols[i], &mut source, mode).await {
+            Ok(n) => {
+                synced += n;
+                i += 1;
+            }
+            // One unreadable root (a volume in a bad state) mustn't keep the others from syncing.
+            Err(e) if several && e.downcast_ref::<ScanFailed>().is_some() => {
+                tracing::warn!(
+                    error = format!("{e:#}"),
+                    "index root unreadable; skipped until the next session"
+                );
+                vols.remove(i);
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     phase(crate::control::Phase::Idle);
