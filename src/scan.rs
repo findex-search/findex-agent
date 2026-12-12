@@ -1,5 +1,6 @@
 //! Change Sources. Unix: walks an Index Root on one filesystem and turns each Entry into an
-//! `EntryRecord`. Windows: NTFS volumes through the USN journal (`ntfs` + `usn`). File Identity on Unix is `(st_dev, inode)`: the Volume is `st_dev` and the
+//! `EntryRecord`. Windows: whole NTFS volumes through the USN journal (`ntfs` + `usn`), everything
+//! else by folder walk and `ReadDirectoryChangesW` (`winwalk`). File Identity on Unix is `(st_dev, inode)`: the Volume is `st_dev` and the
 //! Local ID is the inode, so renames keep their Local ID. Windows uses the USN journal instead
 //! (Agent Step B).
 
@@ -185,28 +186,66 @@ pub(crate) fn read_changes(
     Ok(None)
 }
 
-/// Drive letter of a Windows Index Root such as `C:\\`.
+/// Drive letter of a Windows Index Root such as `C:\\` (the NTFS journal path only).
 #[cfg(windows)]
 fn letter(root: &Path) -> anyhow::Result<char> {
-    let s = root.to_string_lossy();
-    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let s = shown(root);
     s.chars()
         .next()
         .filter(char::is_ascii_alphabetic)
         .filter(|_| s.get(1..2) == Some(":"))
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "Windows Index Roots are whole NTFS volumes such as C:\\ (got {})",
-                root.display()
-            )
-        })
+        .ok_or_else(|| anyhow::anyhow!("no drive letter in {}", root.display()))
 }
 
+/// A Windows path as users see it (without the `\\?\` prefix).
+#[cfg(windows)]
+fn shown(root: &Path) -> String {
+    let s = root.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+}
+
+/// The volume `root` is on, and whether `root` is its top folder.
+#[cfg(windows)]
+fn place(root: &Path) -> anyhow::Result<(crate::ntfs::VolumeInfo, bool)> {
+    let info = crate::ntfs::volume_info(root)?;
+    let top = crate::winwalk::is_top(&shown(root), &info.top);
+    Ok((info, top))
+}
+
+/// The Volume id: the volume serial for a whole volume (any filesystem), else the serial and the
+/// folder's path below the volume's top, so it survives reboots and letter changes.
 #[cfg(windows)]
 pub(crate) fn volume_of(root: &Path) -> anyhow::Result<u64> {
-    Ok(u64::from(
-        crate::ntfs::Volume::open(letter(root)?)?.serial()?,
-    ))
+    let (info, top) = place(root)?;
+    if top {
+        return Ok(u64::from(info.serial));
+    }
+    let s = shown(root);
+    let below = s.get(info.top.len()..).unwrap_or(&s);
+    Ok(crate::winwalk::folder_volume_id(info.serial, below))
+}
+
+/// Full Scan. A whole NTFS volume uses the fast path (below); every other root (FAT, exFAT,
+/// `ReFS`, Btrfs, a folder inside a volume, or excluded folders) a directory walk.
+#[cfg(windows)]
+pub(crate) fn scan(
+    root: &Path,
+    mode: Mode,
+    excludes: &[std::path::PathBuf],
+    emit: impl FnMut(EntryRecord) -> anyhow::Result<()>,
+) -> anyhow::Result<Scanned> {
+    let (info, top) = place(root)?;
+    if crate::winwalk::use_journal(&info.filesystem, top, !excludes.is_empty()) {
+        let letter = letter(root)?;
+        match crate::ntfs::Volume::open(letter).and_then(|v| v.journal()) {
+            Ok(journal) => return scan_ntfs(letter, journal, mode, emit),
+            Err(e) => {
+                tracing::warn!(root = %root.display(), error = %e, "NTFS journal unavailable; walking folders instead");
+            }
+        }
+    }
+    tracing::info!(root = %root.display(), filesystem = info.filesystem, "scanning by folder walk");
+    crate::winwalk::scan(root, top, mode, excludes, emit)
 }
 
 /// Full Scan of an NTFS volume: walks every folder with `FileIdExtdDirectoryInfo`, which returns
@@ -215,18 +254,12 @@ pub(crate) fn volume_of(root: &Path) -> anyhow::Result<u64> {
 /// Never enters links or reparse folders (cloud placeholders stay offline). Unreadable folders
 /// are skipped.
 #[cfg(windows)]
-pub(crate) fn scan(
-    root: &Path,
+fn scan_ntfs(
+    letter: char,
+    journal: crate::ntfs::Journal,
     mode: Mode,
-    excludes: &[std::path::PathBuf],
     mut emit: impl FnMut(EntryRecord) -> anyhow::Result<()>,
 ) -> anyhow::Result<Scanned> {
-    anyhow::ensure!(
-        excludes.is_empty(),
-        "excluded folders aren't supported on NTFS volumes yet"
-    );
-    let letter = letter(root)?;
-    let journal = crate::ntfs::Volume::open(letter)?.journal()?;
     let mut buf = vec![0u64; 8 * 1024]; // 64 KB
     let mut count = 0u64;
     let mut skipped = 0u64;
@@ -306,9 +339,17 @@ pub(crate) fn read_changes(
     cursor: &[u8],
 ) -> anyhow::Result<Option<(Vec<Change>, Vec<u8>)>> {
     use findex_proto::v1::change;
+    if let Some(generation) = crate::winwalk::decode_cursor(cursor) {
+        return crate::winwalk::read_changes(root, generation);
+    }
     let Some((id, mut usn)) = crate::usn::decode_cursor(cursor) else {
         return Ok(None);
     };
+    // A journal Cursor for a root that walks now (filesystem or root changed): start over.
+    match place(root) {
+        Ok((info, top)) if crate::winwalk::use_journal(&info.filesystem, top, false) => {}
+        _ => return Ok(None),
+    }
     let vol = crate::ntfs::Volume::open(letter(root)?)?;
     let journal = vol.journal()?;
     if journal.id != id || usn < journal.first_usn || usn > journal.next_usn {

@@ -22,6 +22,7 @@ mod thumbs;
 mod usn;
 #[cfg(windows)]
 mod winipc;
+mod winwalk;
 
 use std::path::Path;
 

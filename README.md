@@ -12,12 +12,15 @@ Part of **[findex](https://github.com/findex-search)**, a self-hosted, multi-dev
 
 ```sh
 findex-agent enroll <state-dir> <code>           # code from `findex-server enroll`
-findex-agent sync <state-dir> <folder> [--watch] # Windows: a whole volume such as C:\\
+findex-agent sync <state-dir> <folder> [--watch] # Windows: a volume such as C:\\ or any folder
 findex-agent scan <folder> [--exclude <path>]…   # walk to stdout (pipe format) for a sync elsewhere
 ```
 
-On Windows, `--watch` follows the NTFS change journal, so a running Agent sends changes within
-seconds and catches up from its Cursor after a restart. Linux syncs on each run (schedule it).
+On Windows, `--watch` follows the NTFS change journal for whole NTFS volumes, so a running Agent
+sends changes within seconds and catches up from its Cursor after a restart. Other filesystems
+(FAT32, exFAT, ReFS, Btrfs through WinBtrfs), folders inside a volume and roots with `--exclude`
+are Scanned by folder walk and Watched with `ReadDirectoryChangesW`; they get a full Reconcile
+after each start, on an overflow and every 12 hours. Linux syncs on each run (schedule it).
 Quiet Mode paces the Scan; `--active` drops the pacing.
 
 ## Build

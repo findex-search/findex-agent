@@ -36,7 +36,6 @@ pub(crate) struct Journal {
 /// An open NTFS volume handle (read-only).
 pub(crate) struct Volume {
     handle: HANDLE,
-    letter: char,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -63,31 +62,7 @@ impl Volume {
         if handle == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { handle, letter })
-    }
-
-    /// The volume serial number (Volume Fingerprint and Volume id).
-    pub(crate) fn serial(&self) -> io::Result<u32> {
-        let root = wide(&format!(r"{}:\", self.letter));
-        let mut serial = 0u32;
-        // SAFETY: `root` is NUL-terminated and outlives the call; `serial` is a valid out
-        // pointer; every other out buffer is null with size 0, which the API allows.
-        let ok = unsafe {
-            GetVolumeInformationW(
-                root.as_ptr(),
-                std::ptr::null_mut(),
-                0,
-                &raw mut serial,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(serial)
+        Ok(Self { handle })
     }
 
     /// One `DeviceIoControl` call; returns the bytes written to `out`.
@@ -324,21 +299,72 @@ pub(crate) fn stat_by_id(volume_hint: &Handle, frn: u64) -> io::Result<Stat> {
     })
 }
 
+/// The top folder (mount point, such as `D:\\`) of the volume `shown` (no `\\?\` prefix) is on,
+/// NUL-terminated.
+fn volume_top(shown: &str) -> io::Result<[u16; 261]> {
+    let w = wide(shown);
+    let mut top = [0u16; 261];
+    let len = u32::try_from(top.len()).map_err(io::Error::other)?;
+    // SAFETY: `w` is NUL-terminated and outlives the call; `top` is writable for `len` units.
+    if unsafe { GetVolumePathNameW(w.as_ptr(), top.as_mut_ptr(), len) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(top)
+}
+
+fn utf16_until_nul(b: &[u16]) -> String {
+    String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())])
+}
+
+/// What the Agent needs to know about the volume an Index Root is on.
+#[derive(Debug, Clone)]
+pub(crate) struct VolumeInfo {
+    /// Its top folder, such as `D:\\`.
+    pub(crate) top: String,
+    pub(crate) serial: u32,
+    /// As Windows names it: `NTFS`, `FAT32`, `exFAT`, `ReFS`, `Btrfs`, …
+    pub(crate) filesystem: String,
+}
+
+/// Top folder, serial and filesystem of the volume `root` is on (any filesystem).
+pub(crate) fn volume_info(root: &std::path::Path) -> io::Result<VolumeInfo> {
+    let shown = root.to_string_lossy();
+    let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown);
+    let top = volume_top(shown)?;
+    let mut serial = 0u32;
+    let mut fs = [0u16; 64];
+    let fs_len = u32::try_from(fs.len()).map_err(io::Error::other)?;
+    // SAFETY: `top` is NUL-terminated; `serial` is a valid out pointer and `fs` is writable for
+    // `fs_len` units; the label, component length and flags outputs are optional and null.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            top.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            &raw mut serial,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs.as_mut_ptr(),
+            fs_len,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(VolumeInfo {
+        top: utf16_until_nul(&top),
+        serial,
+        filesystem: utf16_until_nul(&fs),
+    })
+}
+
 /// The volume GUID path (`\\?\Volume{GUID}\`) of the Volume whose top folder is `root`; `None`
 /// when `root` is a folder inside a Volume, or the Volume has no GUID path (network shares).
 pub(crate) fn volume_guid_path(root: &std::path::Path) -> Option<String> {
     let shown = root.to_string_lossy();
     let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown);
-    let w = wide(shown);
-    let mut top = [0u16; 261];
-    // SAFETY: `w` is NUL-terminated and outlives the call; `top` is writable for its length.
-    let ok =
-        unsafe { GetVolumePathNameW(w.as_ptr(), top.as_mut_ptr(), u32::try_from(top.len()).ok()?) };
-    if ok == 0 {
-        return None;
-    }
-    let end = top.iter().position(|&c| c == 0).unwrap_or(top.len());
-    let top_str = String::from_utf16_lossy(&top[..end]);
+    let top = volume_top(shown).ok()?;
+    let top_str = utf16_until_nul(&top);
     if top_str.trim_end_matches('\\') != shown.trim_end_matches('\\') {
         return None;
     }

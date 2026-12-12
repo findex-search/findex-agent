@@ -17,7 +17,7 @@ const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
 /// `FILE_ATTRIBUTE_OFFLINE`.
 const ATTR_OFFLINE: u32 = 0x1000;
 /// Name-surrogate reparse tags (symlinks, junctions/mount points) carry this bit.
-const TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+pub(crate) const TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 /// Cloud Files placeholder tags (`OneDrive` & co.): `IO_REPARSE_TAG_CLOUD` and `CLOUD_1..F`.
 fn is_cloud_tag(tag: u32) -> bool {
     tag & 0xFFFF_0FFF == 0x9000_001A
