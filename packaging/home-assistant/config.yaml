@@ -1,0 +1,17 @@
+name: findex Agent
+version: "0.13.2-3"
+slug: findex_agent
+description: Indexes Home Assistant's folders (names, sizes, dates) into the findex Server
+arch: [aarch64]
+init: false
+startup: application
+boot: auto
+# Mounts the data partition read-only itself: all HA folders share one Volume, and an
+# Agent indexes one root per Volume.
+privileged: [SYS_ADMIN, DAC_READ_SEARCH]
+apparmor: false
+full_access: true
+options:
+  enrollment_code: ""
+schema:
+  enrollment_code: password?
