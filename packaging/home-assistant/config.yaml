@@ -1,5 +1,5 @@
 name: findex Agent
-version: "0.13.2-3"
+version: "0.14.1"
 slug: findex_agent
 description: Indexes Home Assistant's folders (names, sizes, dates) into the findex Server
 arch: [aarch64]
