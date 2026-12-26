@@ -4,14 +4,13 @@
 //! device (root, or a container given the disk read-only, where the partition is read at its
 //! offset on the whole disk). Unreadable devices just leave the keys out.
 
-use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom};
 
 use crate::props::Props;
 
-/// `len` bytes at `offset` of `device`, or nothing.
+/// `len` bytes at `offset` of the block device the kernel calls `device`, or nothing.
 pub(crate) fn read_at(device: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
-    let mut f = fs::File::open(device).ok()?;
+    let mut f = crate::blockdev::open(device)?;
     f.seek(SeekFrom::Start(offset)).ok()?;
     let mut buf = vec![0u8; len];
     f.read_exact(&mut buf).ok()?;

@@ -8,7 +8,10 @@ use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use crate::disk::{Mount, bus_and_port, parse_mountinfo, unraid_member};
+use findex_proto::v1::Disk;
+
+use crate::blockdev::Identity;
+use crate::disk::{Mount, bus_and_port, parse_mountinfo, unraid_id, unraid_member};
 use crate::props::Props;
 
 fn read(p: impl AsRef<Path>) -> String {
@@ -24,33 +27,15 @@ fn read_u64(p: impl AsRef<Path>) -> Option<u64> {
 pub(crate) fn info(root: &Path) -> (Props, String) {
     let mut p = Props::default();
     statvfs(&mut p, root);
-    let Ok(meta) = fs::metadata(root) else {
+    let Some((mount, (hw_major, hw_minor))) = locate(root) else {
         return (p, String::new());
     };
-    let dev = meta.dev();
-    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
-    let mounts = parse_mountinfo(&read("/proc/self/mountinfo"));
-    // The mount whose device matches, deepest mount point first (bind mounts repeat devices).
-    // btrfs gives files an anonymous device number that mountinfo doesn't list; then the
-    // deepest mount containing `root` is the one.
-    let containing = |exact: bool| {
-        mounts
-            .iter()
-            .filter(|m| !exact || (m.major == major && m.minor == minor))
-            .filter(|m| root.starts_with(&m.target))
-            .max_by_key(|m| m.target.len())
-    };
-    let mount: Option<&Mount> = containing(true).or_else(|| containing(false));
+    let mount = mount.as_ref();
     let fs_name = mount.map(|m| m.fs.clone()).unwrap_or_default();
     if let Some(m) = mount {
         p.text("fs.mount_options", &m.options);
         p.text("fs.options", &m.super_options);
     }
-    // The block device behind it: its own numbers, or (btrfs) the mount's source.
-    let (hw_major, hw_minor) = mount
-        .filter(|m| m.major != major || m.minor != minor || m.major == 0)
-        .and_then(|m| source_numbers(&m.source))
-        .unwrap_or((major, minor));
     if let Some(m) = mount.filter(|m| m.source.starts_with("/dev/")) {
         p.text("partition.device", &m.source);
     }
@@ -72,6 +57,31 @@ pub(crate) fn info(root: &Path) -> (Props, String) {
         crate::boot::disk_header(&mut p, &disk);
     }
     (p, fs_name)
+}
+
+/// The mount `root` is on and the device number of the block device behind it.
+fn locate(root: &Path) -> Option<(Option<Mount>, (u32, u32))> {
+    let dev = fs::metadata(root).ok()?.dev();
+    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
+    let mounts = parse_mountinfo(&read("/proc/self/mountinfo"));
+    // The mount whose device matches, deepest mount point first (bind mounts repeat devices).
+    // btrfs gives files an anonymous device number that mountinfo doesn't list; then the
+    // deepest mount containing `root` is the one.
+    let containing = |exact: bool| {
+        mounts
+            .iter()
+            .filter(|m| !exact || (m.major == major && m.minor == minor))
+            .filter(|m| root.starts_with(&m.target))
+            .max_by_key(|m| m.target.len())
+    };
+    let mount = containing(true).or_else(|| containing(false)).cloned();
+    // The block device behind it: its own numbers, or (btrfs) the mount's source.
+    let numbers = mount
+        .as_ref()
+        .filter(|m| m.major != major || m.minor != minor || m.major == 0)
+        .and_then(|m| crate::blockdev::numbers(&m.source))
+        .unwrap_or((major, minor));
+    Some((mount, numbers))
 }
 
 /// What only the on-disk superblocks hold (ext4 state, times and features; btrfs member
@@ -158,15 +168,6 @@ fn statvfs(p: &mut Props, root: &Path) {
         "fs.read_only",
         st.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY),
     );
-}
-
-/// Major and minor of a block device node such as `/dev/sdj1`, from sysfs.
-fn source_numbers(source: &str) -> Option<(u32, u32)> {
-    let name = source.strip_prefix("/dev/")?;
-    let name = Path::new(name).file_name()?.to_string_lossy().into_owned();
-    let dev = read(format!("/sys/class/block/{name}/dev"));
-    let (a, b) = dev.split_once(':')?;
-    Some((a.parse().ok()?, b.parse().ok()?))
 }
 
 /// The `E:KEY=value` lines of udev's database entry for a block device.
@@ -418,10 +419,18 @@ fn decode_hex_escapes(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The disk under a block device: model, serial, bus, sector sizes, TRIM, temperature, SMART.
+/// The physical disk under a block device, when there is exactly one.
 fn hardware(p: &mut Props, major: u32, minor: u32) {
+    if let [dir] = physical(major, minor).as_slice() {
+        disk_facts(p, dir);
+    }
+}
+
+/// The physical disks (`/sys/block/sdb`) under a block device: the disk of a partition, the
+/// members of a RAID, LVM or dm-crypt device, the one disk of an Unraid array slot.
+fn physical(major: u32, minor: u32) -> Vec<PathBuf> {
     let Ok(mut dev) = fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")) else {
-        return;
+        return Vec::new();
     };
     // A partition's disk is its parent directory.
     if dev.join("partition").exists()
@@ -429,23 +438,135 @@ fn hardware(p: &mut Props, major: u32, minor: u32) {
     {
         dev = parent.to_path_buf();
     }
-    // An Unraid array disk (`md1p1`) is a virtual device over one physical disk.
-    if let Some(name) = dev.file_name().map(|n| n.to_string_lossy().into_owned())
-        && let Some(member) = unraid_member(&name, &read("/proc/mdstat"))
-    {
-        dev = PathBuf::from(format!("/sys/block/{member}"));
+    let slaves: Vec<PathBuf> = fs::read_dir(dev.join("slaves"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let source = format!("/dev/{}", e.file_name().to_string_lossy());
+            crate::blockdev::numbers(&source)
+        })
+        .flat_map(|(a, b)| physical(a, b))
+        .collect();
+    if !slaves.is_empty() {
+        return slaves;
     }
+    // An Unraid array disk (`md1p1`) is a virtual device over one physical disk.
+    let mdstat = read("/proc/mdstat");
+    if let Some(name) = dev.file_name().map(|n| n.to_string_lossy().into_owned())
+        && let Some(member) = unraid_member(&name, &mdstat)
+    {
+        let dir = PathBuf::from(format!("/sys/block/{member}"));
+        // The driver noted the name when the array started: only that very disk counts.
+        let same =
+            unraid_id(&member, &mdstat).is_some_and(|(_, id)| Identity::of(&dir).is_unraid_id(&id));
+        return if same { vec![dir] } else { Vec::new() };
+    }
+    vec![dev]
+}
+
+/// Every physical disk of this Device, with the Volumes of `roots` that have data on it.
+pub(crate) fn disks(roots: &[(PathBuf, u64)]) -> Vec<Disk> {
+    let on: Vec<(u64, Vec<PathBuf>)> = roots
+        .iter()
+        .map(|(root, id)| (*id, disks_under(root)))
+        .collect();
+    let mdstat = read("/proc/mdstat");
+    let mut found: Vec<Disk> = Vec::new();
+    let mut dirs: Vec<PathBuf> = fs::read_dir("/sys/block")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // Virtual devices (loop, md, dm, zram) have no `device`; optical and floppy drives and
+        // the boot areas of eMMC aren't disks.
+        let other = name.starts_with("sr") || name.starts_with("fd") || name.contains("boot");
+        if other || !dir.join("device").exists() || read_u64(dir.join("size")).unwrap_or(0) == 0 {
+            continue;
+        }
+        let mut p = Props::default();
+        disk_facts(&mut p, &dir);
+        if let Some((slot, id)) = unraid_id(&name, &mdstat)
+            && Identity::of(&dir).is_unraid_id(&id)
+        {
+            p.text("disk.unraid_slot", &slot);
+        }
+        let real = fs::canonicalize(&dir).ok();
+        let mut disk_id = disk_id(&dir);
+        if found.iter().any(|d| d.disk_id == disk_id) {
+            // Cheap USB sticks share a serial number.
+            disk_id = format!("{disk_id}@{name}");
+        }
+        found.push(Disk {
+            disk_id,
+            volume_ids: on
+                .iter()
+                .filter(|(_, under)| under.iter().any(|u| fs::canonicalize(u).ok() == real))
+                .map(|(id, _)| *id)
+                .collect(),
+            properties: p.into_map(),
+        });
+    }
+    found
+}
+
+/// The physical disks with data of the Volume `root` is on: every member of a btrfs filesystem,
+/// else the disks under its block device.
+fn disks_under(root: &Path) -> Vec<PathBuf> {
+    let Some((mount, numbers)) = locate(root) else {
+        return Vec::new();
+    };
+    let members: Vec<PathBuf> = mount
+        .filter(|m| m.fs == "btrfs")
+        .and_then(|m| fs::read_dir(btrfs_dir(&m.source)?.join("devices")).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let source = format!("/dev/{}", e.file_name().to_string_lossy());
+            crate::blockdev::numbers(&source)
+        })
+        .flat_map(|(a, b)| physical(a, b))
+        .collect();
+    if members.is_empty() {
+        physical(numbers.0, numbers.1)
+    } else {
+        members
+    }
+}
+
+/// Serial number, else World Wide Name, else the device name.
+fn disk_id(dir: &Path) -> String {
+    let Identity { serial, wwid } = Identity::of(dir);
+    if !serial.is_empty() {
+        serial
+    } else if !wwid.is_empty() {
+        wwid
+    } else {
+        let name = dir.file_name().unwrap_or_default();
+        format!("dev:{}", name.to_string_lossy())
+    }
+}
+
+/// Facts about the disk at `dir` (`/sys/block/sdb`): model, serial, bus, sector sizes, TRIM,
+/// temperature, SMART.
+fn disk_facts(p: &mut Props, dir: &Path) {
+    let dev = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let device = dev.join("device");
     p.text("disk.vendor", &read(device.join("vendor")));
     p.text("disk.model", &read(device.join("model")));
     if !p.has("disk.model") {
         p.text("disk.model", &read(device.join("name"))); // SD/eMMC
     }
-    for f in [device.join("serial"), dev.join("serial")] {
-        if !p.has("disk.serial") {
-            p.text("disk.serial", &read(f));
-        }
-    }
+    let identity = Identity::of(&dev);
+    p.text("disk.serial", &identity.serial);
     p.text("disk.wwn", &read(device.join("wwid")));
     for f in ["firmware_rev", "rev", "fwrev"] {
         if !p.has("disk.firmware") {
@@ -498,7 +619,16 @@ fn hardware(p: &mut Props, major: u32, minor: u32) {
     if let Some(name) = dev.file_name() {
         let disk = format!("/dev/{}", name.to_string_lossy());
         p.text("disk.device", &disk);
-        crate::smart::fill(p, &disk);
+        let node = crate::blockdev::node(&disk);
+        // A USB enclosure has a serial number of its own, and some disks give the kernel none:
+        // then the device number alone, which `node` matched, says which disk it is.
+        let unchecked = bus == "usb" || identity.is_empty();
+        crate::smart::fill(
+            p,
+            &disk_id(&dev),
+            node.as_deref().and_then(Path::to_str),
+            |v| unchecked || identity.matches(v),
+        );
     }
 }
 

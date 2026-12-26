@@ -3,9 +3,12 @@
 //!
 //! Every ATA attribute with a valid value is reported as `smart.<id>_<name>.{raw,normalized,
 //! worst,threshold}` (id zero-padded to three digits so keys sort by id), and every numeric field
-//! of the `NVMe` health log as `nvme.*`.
+//! of the `NVMe` health log as `nvme.*`. `smart.read_at` is when the disk was asked. Without data,
+//! `smart.unavailable` says why, so "unknown" is never mistaken for "healthy".
 
+use std::collections::HashMap;
 use std::process::Command;
+use std::sync::Mutex;
 
 use serde_json::Value;
 
@@ -27,21 +30,115 @@ fn smartctl() -> Option<&'static str> {
         .copied()
 }
 
-/// Reads SMART for the disk `device` (`/dev/sda`, `/dev/nvme0`, Windows `/dev/pd0`) into `p`.
-pub(crate) fn fill(p: &mut Props, device: &str) {
-    let Some(exe) = smartctl() else {
+/// `smart.unavailable`: the report was about another disk than the kernel has there.
+pub(crate) const MISMATCH: &str = "identity_mismatch";
+/// `smart.unavailable`: asleep, and not read since the Agent started.
+const STANDBY: &str = "standby";
+const NO_ACCESS: &str = "no_access";
+const NO_SMARTCTL: &str = "no_smartctl";
+const UNSUPPORTED: &str = "unsupported";
+
+/// The last good reading of each disk, by disk id. A sleeping disk isn't woken: it shows this one
+/// with its own `smart.read_at`. A fresh one is reused, as a disk is asked about once for each
+/// Volume on it and once for itself.
+static LAST: Mutex<Option<HashMap<String, (Props, i64)>>> = Mutex::new(None);
+const FRESH_NS: i64 = 60 * 1_000_000_000;
+
+fn now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_nanos()).ok())
+        .unwrap_or(0)
+}
+
+/// Reads SMART of the disk `id` through its device node (`/dev/sda`, Windows `/dev/pd0`; `None`
+/// when there is none) into `p`. `is_it` decides whether a report is about that disk; if not,
+/// nothing of it is used.
+pub(crate) fn fill(p: &mut Props, id: &str, device: Option<&str>, is_it: impl Fn(&Value) -> bool) {
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let last = last.get_or_insert_with(HashMap::new);
+    let now = now_ns();
+    if let Some((props, at)) = last.get(id)
+        && (0..FRESH_NS).contains(&now.saturating_sub(*at))
+    {
+        p.extend(props.clone());
         return;
+    }
+    let outcome = match device {
+        Some(device) => ask(device),
+        None => Err(NO_ACCESS),
     };
+    match outcome {
+        Ok(v) if is_it(&v) => {
+            let mut props = Props::default();
+            apply(&mut props, &v);
+            props.flag("disk.asleep", false);
+            props.time_ns("smart.read_at", now);
+            last.insert(id.to_owned(), (props.clone(), now));
+            p.extend(props);
+        }
+        Ok(_) => {
+            tracing::warn!(id, device, "smartctl reported another disk; ignored");
+            p.text("smart.unavailable", MISMATCH);
+        }
+        Err(STANDBY) => {
+            p.flag("disk.asleep", true);
+            match last.get(id) {
+                Some((props, _)) => p.extend(props.subset(&["smart.", "nvme."])),
+                None => p.text("smart.unavailable", STANDBY),
+            }
+        }
+        Err(why) => p.text("smart.unavailable", why),
+    }
+}
+
+/// smartctl's report on `device`, or why there is no health data in it.
+fn ask(device: &str) -> Result<Value, &'static str> {
+    let exe = smartctl().ok_or(NO_SMARTCTL)?;
     // `-n standby`: don't spin up a sleeping HDD just to read counters.
-    let Ok(out) = Command::new(exe)
+    let out = Command::new(exe)
         .args(["--json=c", "-x", "-n", "standby", device])
         .output()
-    else {
-        return;
-    };
-    if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
-        apply(p, &v);
+        .map_err(|_| NO_SMARTCTL)?;
+    let v = serde_json::from_slice::<Value>(&out.stdout).map_err(|_| UNSUPPORTED)?;
+    match no_data(&v) {
+        Some(why) => Err(why),
+        None => Ok(v),
     }
+}
+
+/// Why a report holds no health data; `None` when it does.
+fn no_data(v: &Value) -> Option<&'static str> {
+    let health = [
+        "smart_status",
+        "ata_smart_attributes",
+        "nvme_smart_health_information_log",
+    ];
+    if health.iter().any(|k| v[k].is_object()) {
+        return None;
+    }
+    let messages: Vec<String> = v["smartctl"]["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| Some(m["string"].as_str()?.to_lowercase()))
+        .collect();
+    let says = |words: &[&str]| messages.iter().any(|m| words.iter().any(|w| m.contains(w)));
+    Some(if says(&["standby mode", "sleep mode"]) {
+        STANDBY
+    } else if says(&[
+        "permission denied",
+        "not permitted",
+        "no such device",
+        "no such file",
+    ]) {
+        NO_ACCESS
+    } else {
+        UNSUPPORTED
+    })
 }
 
 /// Copies what smartctl reported into `p`; smartctl's model, serial and firmware win over the
@@ -308,6 +405,20 @@ fn nvme_log(p: &mut Props, log: &Value) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_data_says_why() {
+        let report = |text: &str| serde_json::json!({ "smartctl": { "exit_status": 2, "messages": [{ "string": text }] } });
+        let why = |text: &str| super::no_data(&report(text));
+        assert_eq!(why("Device is in STANDBY mode, exit(2)"), Some("standby"));
+        assert_eq!(
+            why("Smartctl open device: /dev/sda failed: Operation not permitted"),
+            Some("no_access")
+        );
+        assert_eq!(why("/dev/sda: Unknown USB bridge"), Some("unsupported"));
+        let healthy = serde_json::json!({ "smart_status": { "passed": true } });
+        assert_eq!(super::no_data(&healthy), None);
+    }
+
     #[test]
     fn empty_self_test_log_is_never_run() -> anyhow::Result<()> {
         let v: serde_json::Value = serde_json::from_str(

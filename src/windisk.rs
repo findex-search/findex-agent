@@ -191,17 +191,65 @@ pub(crate) fn info(root: &Path) -> (Props, String) {
         && let Some(disk) = parse::disk_extents(&mut p, &buf[..n])
     {
         let device = format!(r"\\.\PhysicalDrive{disk}");
-        if let Ok(d) = open_device(&device)
-            && let Ok(n) = device_ioctl::<u8>(d.0, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, None, &mut buf)
-        {
-            parse::geometry(&mut p, &buf[..n]);
+        if let Ok(d) = open_device(&device) {
+            physical(&mut p, d.0, u64::from(disk), &mut buf);
         }
-        p.text("disk.device", &device);
-        crate::smart::fill(&mut p, &format!("/dev/pd{disk}"));
         crate::boot::disk_header(&mut p, &device);
     }
     crate::boot::efi_bootloaders(&mut p, Path::new(&top_str));
     (p, fs_name)
+}
+
+/// Facts about the open disk `\\\\.\\PhysicalDrive<disk>`: geometry, storage properties, SMART.
+/// smartctl's `/dev/pd<disk>` is the same Windows disk number.
+fn physical(p: &mut Props, handle: HANDLE, disk: u64, buf: &mut [u8]) {
+    if let Ok(n) = device_ioctl::<u8>(handle, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, None, buf) {
+        parse::geometry(p, &buf[..n]);
+    }
+    p.text("disk.device", &format!(r"\\.\PhysicalDrive{disk}"));
+    let id = match p.get_text("disk.serial") {
+        Some(serial) => serial.to_owned(),
+        None => format!("dev:pd{disk}"),
+    };
+    crate::smart::fill(p, &id, Some(&format!("/dev/pd{disk}")), |_| true);
+}
+
+/// Every physical disk Windows has, with the Volumes of `roots` on it.
+pub(crate) fn disks(roots: &[(std::path::PathBuf, u64)]) -> Vec<findex_proto::v1::Disk> {
+    /// Windows numbers disks from 0, with gaps after one is unplugged.
+    const MAX_DISK: u64 = 64;
+    let on: Vec<(u64, String)> = roots
+        .iter()
+        .filter_map(|(root, id)| Some((*id, info(root).0.get_text("disk.device")?.to_owned())))
+        .collect();
+    let mut buf = vec![0u8; 4096];
+    let mut found: Vec<findex_proto::v1::Disk> = Vec::new();
+    for disk in 0..MAX_DISK {
+        let device = format!(r"\\.\PhysicalDrive{disk}");
+        let Ok(h) = open_device(&device) else {
+            continue;
+        };
+        let mut p = Props::default();
+        storage(&mut p, h.0, &mut buf);
+        let mut disk_id = match p.get_text("disk.serial") {
+            Some(serial) => serial.to_owned(),
+            None => format!("dev:pd{disk}"),
+        };
+        physical(&mut p, h.0, disk, &mut buf);
+        if found.iter().any(|d| d.disk_id == disk_id) {
+            disk_id = format!("{disk_id}@pd{disk}");
+        }
+        found.push(findex_proto::v1::Disk {
+            disk_id,
+            volume_ids: on
+                .iter()
+                .filter(|(_, d)| *d == device)
+                .map(|(id, _)| *id)
+                .collect(),
+            properties: p.into_map(),
+        });
+    }
+    found
 }
 
 /// `WinBtrfs` private FSCTLs: `CTL_CODE(FILE_DEVICE_UNKNOWN, fn, METHOD_OUT_DIRECT,

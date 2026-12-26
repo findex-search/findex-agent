@@ -4,6 +4,8 @@
 
 pub mod archive;
 mod bitlocker;
+#[cfg(unix)]
+mod blockdev;
 mod boot;
 mod btrfs;
 mod client;

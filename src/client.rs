@@ -341,13 +341,25 @@ struct Root {
     gap_pause: std::time::Duration,
 }
 
-/// Announces `root`'s Volume (with its Volume Properties) and returns where the Server left off.
-async fn announce(
-    conn: &Conn,
-    reply: &HelloReply,
-    root: &Path,
-    volume_id: u64,
-) -> anyhow::Result<Root> {
+/// How often a long Session reports Volume Properties and Disks again: free space and SMART
+/// data would otherwise stay as old as the connection.
+const REPORT_EVERY: std::time::Duration = std::time::Duration::from_hours(6);
+
+/// Reports every physical disk of this Device; nothing where the platform doesn't show them.
+async fn announce_disks(conn: &Conn, vols: &[Root]) -> anyhow::Result<()> {
+    let roots: Vec<(PathBuf, u64)> = vols.iter().map(|r| (r.path.clone(), r.volume_id)).collect();
+    let disks = tokio::task::spawn_blocking(move || crate::disk::all(&roots)).await?;
+    if !disks.is_empty() {
+        conn.send(agent_message::Body::Disks(
+            findex_proto::v1::DisksAnnounce { disks },
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+/// Announces `root`'s Volume with its Volume Properties.
+async fn announce(conn: &Conn, root: &Path, volume_id: u64) -> anyhow::Result<()> {
     // Windows canonical paths carry a `\\?\` prefix; users never see it, so neither should paths.
     let shown = root.to_string_lossy();
     let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown);
@@ -373,16 +385,20 @@ async fn announce(
         properties: props.into_map(),
         ..VolumeAnnounce::default()
     }))
-    .await?;
+    .await
+}
+
+/// Where the Server left off with the Volume of `root`.
+fn resume(reply: &HelloReply, root: &Path, volume_id: u64) -> Root {
     let resume = reply.volumes.iter().find(|v| v.volume_id == volume_id);
-    Ok(Root {
+    Root {
         path: root.to_path_buf(),
         volume_id,
         seq: resume.map_or(0, |v| v.last_seq),
         cursor: resume.map(|v| v.cursor.clone()).unwrap_or_default(),
         last_gap: None,
         gap_pause: GAP_PAUSE,
-    })
+    }
 }
 
 /// Brings one Index Root up to date: from the Server's Cursor when the Change Source can (NTFS
@@ -471,8 +487,11 @@ pub(crate) async fn sync_root(
     );
     let mut vols = Vec::with_capacity(found.len());
     for (root, id) in &found {
-        vols.push(announce(&conn, &reply, root, *id).await?);
+        announce(&conn, root, *id).await?;
+        vols.push(resume(&reply, root, *id));
     }
+    announce_disks(&conn, &vols).await?;
+    let mut last_report = std::time::Instant::now();
 
     let control = serve.control.clone();
     let phase = |p: crate::control::Phase| {
@@ -521,6 +540,13 @@ pub(crate) async fn sync_root(
                     None => anyhow::bail!("server closed the connection"),
                 },
                 _ = tick.tick() => {
+                    if last_report.elapsed() >= REPORT_EVERY {
+                        for r in &vols {
+                            announce(&conn, &r.path, r.volume_id).await?;
+                        }
+                        announce_disks(&conn, &vols).await?;
+                        last_report = std::time::Instant::now();
+                    }
                     if !watch {
                         if serve.resync.is_some_and(|every| last_sync.elapsed() >= every) {
                             phase(crate::control::Phase::Syncing);

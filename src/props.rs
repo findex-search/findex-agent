@@ -82,6 +82,22 @@ impl Props {
         self.0.get(key)?.kind.as_ref()
     }
 
+    /// The properties whose key starts with one of `prefixes`.
+    pub(crate) fn subset(&self, prefixes: &[&str]) -> Self {
+        let wanted = |k: &str| prefixes.iter().any(|p| k.starts_with(p));
+        let kept = self.0.iter().filter(|(k, _)| wanted(k));
+        Self(kept.map(|(k, v)| (k.clone(), v.clone())).collect())
+    }
+
+    /// Adds every property of `other`, replacing equal keys.
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
+    pub(crate) fn time_ns(&mut self, key: &str, ns: i64) {
+        self.put(key, Kind::TimeNs(ns));
+    }
+
     /// The set for a `VolumeAnnounce`.
     pub(crate) fn into_map(self) -> BTreeMap<String, PropertyValue> {
         self.0

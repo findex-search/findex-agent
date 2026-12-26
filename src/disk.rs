@@ -163,6 +163,33 @@ pub(crate) fn unraid_member(device: &str, mdstat: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The array slot (`parity`, `disk1`, `parity2`) and id (`<model>_<serial>`) Unraid's driver has
+/// for the disk the kernel calls `name`.
+#[cfg(unix)]
+pub(crate) fn unraid_id(name: &str, mdstat: &str) -> Option<(String, String)> {
+    let get = |key: String| mdstat.lines().find_map(|l| l.strip_prefix(&key));
+    let slot = mdstat.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        (v == name).then(|| k.strip_prefix("rdevName."))?
+    })?;
+    let id = get(format!("rdevId.{slot}=")).filter(|id| !id.is_empty())?;
+    let shown = match slot {
+        "0" => "parity".to_owned(),
+        "29" => "parity2".to_owned(),
+        n => format!("disk{n}"),
+    };
+    Some((shown, id.to_owned()))
+}
+
+/// Every physical disk of this Device the platform shows, with the Volumes of `roots` on it.
+/// Empty where the Agent can't list disks (an Android app).
+pub(crate) fn all(roots: &[(std::path::PathBuf, u64)]) -> Vec<findex_proto::v1::Disk> {
+    #[cfg(windows)]
+    return crate::windisk::disks(roots);
+    #[cfg(unix)]
+    return crate::sysfs::disks(roots);
+}
+
 // The parsers and `info` on a real folder are Unix-only; Windows has no tests here yet.
 #[cfg(all(test, unix))]
 mod tests {
@@ -243,5 +270,11 @@ mod tests {
         assert_eq!(unraid_member("md1p1", mdstat).as_deref(), Some("sde"));
         assert_eq!(unraid_member("md2p1", mdstat), None, "missing disk");
         assert_eq!(unraid_member("sda", mdstat), None);
+        let mdstat = "rdevName.0=sdh\nrdevId.0=ST8000_X\nrdevName.1=sdf\nrdevId.1=WDC_Y\nrdevName.2=\nrdevId.2=\nrdevName.29=sdg\nrdevId.29=ST8000_Z\n";
+        let id = |n| unraid_id(n, mdstat);
+        assert_eq!(id("sdh"), Some(("parity".into(), "ST8000_X".into())));
+        assert_eq!(id("sdf"), Some(("disk1".into(), "WDC_Y".into())));
+        assert_eq!(id("sdg"), Some(("parity2".into(), "ST8000_Z".into())));
+        assert_eq!(id("sda"), None);
     }
 }

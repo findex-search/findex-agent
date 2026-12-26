@@ -187,13 +187,15 @@ pub(crate) fn bootloaders(dirs: &[(String, Vec<String>)]) -> Vec<String> {
     out
 }
 
-/// Whether raw reads may touch the disk: never on a spinning disk that smartctl didn't just
+/// Whether raw reads may touch the disk: never on one that sleeps or isn't the one its device
+/// node was thought to be, nor on a spinning disk that smartctl didn't just
 /// find awake (`-n standby` leaves a sleeping disk alone, and so must we).
 pub(crate) fn may_read_raw(p: &Props) -> bool {
-    !matches!(
-        p.get("disk.rotational"),
-        Some(findex_proto::v1::property_value::Kind::Flag(true))
-    ) || p.has("smart.power_on_hours")
+    use findex_proto::v1::property_value::Kind::Flag;
+    let set = |key: &str| p.get(key) == Some(&Flag(true));
+    !set("disk.asleep")
+        && p.get_text("smart.unavailable") != Some(crate::smart::MISMATCH)
+        && (!set("disk.rotational") || p.has("smart.power_on_hours"))
 }
 
 /// Reads the disk's first 8 KiB (MBR and, for 512- or 4096-byte sectors, the GPT header):
@@ -203,7 +205,11 @@ pub(crate) fn disk_header(p: &mut Props, device: &str) {
         return;
     }
     let mut head = vec![0u8; 8192];
-    let Ok(mut f) = fs::File::open(device) else {
+    #[cfg(unix)]
+    let opened = crate::blockdev::open(device);
+    #[cfg(windows)]
+    let opened = fs::File::open(device).ok();
+    let Some(mut f) = opened else {
         return;
     };
     if f.read_exact(&mut head).is_err() {
