@@ -402,8 +402,17 @@ fn scan_refs(
     }
     tracing::info!(root = %root.display(), "ReFS: watching through the USN journal");
     let mut ids = crate::idcache::Ids::default();
-    let (count, skipped) =
-        crate::winids::walk(root, root, 0, true, mode, &[], &mut ids, &mut emit)?;
+    let (count, skipped) = crate::winids::walk(
+        root,
+        root,
+        0,
+        true,
+        crate::dirinfo::Listing::Extended,
+        mode,
+        &[],
+        &mut ids,
+        &mut emit,
+    )?;
     Ok(Scanned {
         count,
         cursor: crate::usn::encode_cursor(journal.id, journal.next_usn),
@@ -443,7 +452,12 @@ fn scan_ntfs(
         };
         let mut restart = true;
         loop {
-            let batch = match crate::ntfs::read_dir(dir, restart, &mut buf) {
+            let batch = match crate::ntfs::read_dir(
+                dir,
+                crate::dirinfo::Listing::Extended,
+                restart,
+                &mut buf,
+            ) {
                 Ok(Some(b)) => b,
                 Ok(None) => break,
                 Err(e) if id == 0 => return Err(e.into()),

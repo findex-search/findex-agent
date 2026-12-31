@@ -14,7 +14,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_128, FILE_ID_DESCRIPTOR,
     FILE_ID_DESCRIPTOR_0, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileAttributeTagInfo,
-    FileBasicInfo, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, FileIdInfo, FileIdType,
+    FileBasicInfo, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
+    FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, FileIdInfo, FileIdType,
     FileStandardInfo, GetFileInformationByHandleEx, GetVolumeInformationW,
     GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, OPEN_EXISTING, OpenFileById,
 };
@@ -212,13 +213,16 @@ pub(crate) fn open_dir(path: &str) -> io::Result<Handle> {
 /// 8-byte aligned scratch buffer. Returns `None` when the folder has no more entries.
 pub(crate) fn read_dir(
     dir: &Handle,
+    listing: crate::dirinfo::Listing,
     restart: bool,
     buf: &mut [u64],
 ) -> io::Result<Option<Vec<crate::dirinfo::DirEntry>>> {
-    let class = if restart {
-        FileIdExtdDirectoryRestartInfo
-    } else {
-        FileIdExtdDirectoryInfo
+    use crate::dirinfo::Listing;
+    let class = match (listing, restart) {
+        (Listing::Extended, true) => FileIdExtdDirectoryRestartInfo,
+        (Listing::Extended, false) => FileIdExtdDirectoryInfo,
+        (Listing::Btrfs, true) => FileIdBothDirectoryRestartInfo,
+        (Listing::Btrfs, false) => FileIdBothDirectoryInfo,
     };
     let bytes = buf.len().saturating_mul(8);
     let len = u32::try_from(bytes).map_err(|_| io::Error::other("buffer too large"))?;
@@ -237,7 +241,7 @@ pub(crate) fn read_dir(
     // SAFETY: a `[u64]` of `buf.len()` elements is exactly `bytes` initialized bytes, and u8 has
     // no alignment or validity requirements; the shared borrow ends before `buf` is reused.
     let raw = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes) };
-    crate::dirinfo::parse(raw)
+    crate::dirinfo::parse(raw, listing)
         .map(Some)
         .ok_or_else(|| io::Error::other("malformed folder listing"))
 }

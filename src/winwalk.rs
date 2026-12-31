@@ -104,7 +104,8 @@ mod imp {
         whole_volume: bool,
         excludes: Vec<PathBuf>,
         /// Local IDs by Name when the walk uses the filesystem's own ids (`winids`).
-        ids: Option<crate::idcache::Ids>,
+        /// With how the filesystem lists them.
+        ids: Option<(crate::idcache::Ids, crate::dirinfo::Listing)>,
         events: mpsc::Receiver<notify::Result<notify::Event>>,
         _watcher: notify::RecommendedWatcher,
     }
@@ -246,12 +247,7 @@ mod imp {
 
     /// Starts a Watch of `root` (replacing an older one) and returns its generation; `None` when
     /// the filesystem can't be watched (the Watch then reconciles periodically).
-    fn start_watch(
-        root: &Path,
-        whole_volume: bool,
-        excludes: &[PathBuf],
-        ids: Option<crate::idcache::Ids>,
-    ) -> Option<u64> {
+    fn start_watch(root: &Path, whole_volume: bool, excludes: &[PathBuf]) -> Option<u64> {
         let (tx, events) = mpsc::channel();
         let started = notify::recommended_watcher(tx).and_then(|mut w| {
             w.watch(root, notify::RecursiveMode::Recursive)?;
@@ -275,7 +271,7 @@ mod imp {
                 started: Instant::now(),
                 whole_volume,
                 excludes: excludes.to_vec(),
-                ids,
+                ids: None,
                 events,
                 _watcher: watcher,
             },
@@ -299,16 +295,17 @@ mod imp {
             .map(|x| std::fs::canonicalize(x).unwrap_or_else(|_| x.clone()))
             .collect();
         if crate::winids::real_ids(filesystem) {
-            if crate::winids::probe(root) {
-                tracing::info!(root = %root.display(), filesystem, "walking with the filesystem's own file ids");
+            if let Some(listing) = crate::winids::probe(root, filesystem) {
+                tracing::info!(root = %root.display(), filesystem, ?listing, "walking with the filesystem's own file ids");
                 let mut ids = crate::idcache::Ids::default();
                 // The Watch starts first; its id map is filled by the walk and handed over after.
-                let generation = start_watch(root, whole_volume, &excludes, None);
+                let generation = start_watch(root, whole_volume, &excludes);
                 let (count, skipped) = crate::winids::walk(
                     root,
                     root,
                     0,
                     whole_volume,
+                    listing,
                     mode,
                     &excludes,
                     &mut ids,
@@ -317,7 +314,7 @@ mod imp {
                 if let Some(g) = generation
                     && let Some(w) = watches().get_mut(root).filter(|w| w.generation == g)
                 {
-                    w.ids = Some(ids);
+                    w.ids = Some((ids, listing));
                 }
                 return Ok(Scanned {
                     count,
@@ -327,7 +324,7 @@ mod imp {
             }
             tracing::info!(root = %root.display(), filesystem, "no usable file ids; using path-based ids");
         }
-        let generation = start_watch(root, whole_volume, &excludes, None);
+        let generation = start_watch(root, whole_volume, &excludes);
         let (count, skipped) = walk(root, root, whole_volume, mode, &excludes, &mut emit)?;
         Ok(Scanned {
             count,
@@ -375,6 +372,7 @@ mod imp {
         whole_volume: bool,
         excludes: &[PathBuf],
         ids: &mut crate::idcache::Ids,
+        listing: crate::dirinfo::Listing,
         paths: Vec<(PathBuf, bool)>,
     ) -> Vec<Change> {
         let mut out = Vec::new();
@@ -383,6 +381,7 @@ mod imp {
             if path == root
                 || !path.starts_with(root)
                 || excludes.iter().any(|x| path.starts_with(x))
+                || path.ancestors().skip(1).any(crate::winids::is_snapshot)
             {
                 continue;
             }
@@ -409,7 +408,7 @@ mod imp {
                     out.push(Change {
                         kind: Some(change::Kind::Upsert(rec)),
                     });
-                    if appeared && descend {
+                    if appeared && descend && !crate::winids::is_snapshot(&path) {
                         let mut emit = |r: EntryRecord| {
                             out.push(Change {
                                 kind: Some(change::Kind::Upsert(r)),
@@ -421,6 +420,7 @@ mod imp {
                             &path,
                             parent,
                             whole_volume,
+                            listing,
                             Mode::Active,
                             excludes,
                             ids,
@@ -464,13 +464,13 @@ mod imp {
             };
             (paths, w.whole_volume, w.excludes.clone(), w.ids.take())
         };
-        if let Some(mut ids) = ids {
-            let changes = id_changes(root, whole_volume, &excludes, &mut ids, paths);
+        if let Some((mut ids, listing)) = ids {
+            let changes = id_changes(root, whole_volume, &excludes, &mut ids, listing, paths);
             if let Some(w) = watches()
                 .get_mut(root)
                 .filter(|w| w.generation == generation)
             {
-                w.ids = Some(ids);
+                w.ids = Some((ids, listing));
             }
             return Ok(Some((changes, super::encode_cursor(generation))));
         }

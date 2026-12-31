@@ -11,6 +11,18 @@ pub(crate) fn real_ids(filesystem: &str) -> bool {
     ["refs", "btrfs"].contains(&filesystem.to_ascii_lowercase().as_str())
 }
 
+/// Whether `path` is the content of a Snapper snapshot (`….snapshots\<number>\snapshot`): a full
+/// copy of a whole subvolume, dozens of them on a system disk. The Folder itself is an Entry, what
+/// is below it isn't, as on Linux, where a walk never crosses into another subvolume.
+pub(crate) fn is_snapshot(path: &std::path::Path) -> bool {
+    let mut up = path.iter().rev().map(|c| c.to_string_lossy());
+    up.next().is_some_and(|n| n == "snapshot")
+        && up
+            .next()
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && up.next().is_some_and(|n| n == ".snapshots")
+}
+
 #[cfg(windows)]
 pub(crate) use imp::{folder_id, probe, record_at, walk};
 
@@ -22,7 +34,7 @@ mod imp {
 
     use findex_proto::v1::EntryRecord;
 
-    use crate::dirinfo::DirEntry;
+    use crate::dirinfo::{DirEntry, Listing};
     use crate::idcache::Ids;
     use crate::scan::Mode;
 
@@ -35,18 +47,50 @@ mod imp {
         name.iter().flat_map(|u| u.to_le_bytes()).collect()
     }
 
-    /// Whether the root's listing carries real (non-zero) ids; otherwise the caller keeps
-    /// path-hash ids.
-    pub(crate) fn probe(root: &Path) -> bool {
+    /// How to list the filesystem `root` is on so that every Entry comes with its own id;
+    /// `None`: no such way, the caller keeps path-hash ids. A listing counts only when the ids
+    /// in it are those of the Entries themselves when opened: one driver's extended listing has
+    /// the parent's id in every record, which merged all Entries of a Folder into one.
+    pub(crate) fn probe(root: &Path, filesystem: &str) -> Option<Listing> {
+        let first = if filesystem.eq_ignore_ascii_case("btrfs") {
+            [Listing::Btrfs, Listing::Extended]
+        } else {
+            [Listing::Extended, Listing::Btrfs]
+        };
+        first.into_iter().find(|&l| lists_own_ids(root, l))
+    }
+
+    /// Entries compared by [`probe`].
+    const PROBED: usize = 16;
+
+    fn lists_own_ids(root: &Path, listing: Listing) -> bool {
         let mut buf = vec![0u64; 8 * 1024];
         let Ok(dir) = crate::ntfs::open_dir(&shown(root)) else {
             return false;
         };
-        match crate::ntfs::read_dir(&dir, true, &mut buf) {
-            Ok(Some(batch)) => batch.iter().all(|e| e.file_id != 0),
-            Ok(None) => crate::ntfs::stat_path(&shown(root)).is_ok_and(|(_, id)| id != 0),
-            Err(_) => false,
+        let batch = match crate::ntfs::read_dir(&dir, listing, true, &mut buf) {
+            Ok(b) => b.unwrap_or_default(),
+            Err(_) => return false,
+        };
+        let mut compared = 0;
+        for e in &batch {
+            if e.file_id == 0 {
+                return false;
+            }
+            // Some can't be opened (`System Volume Information`): others have to do.
+            let child = root.join(String::from_utf16_lossy(&e.name));
+            if let Ok((_, id)) = crate::ntfs::stat_path(&shown(&child)) {
+                if crate::usn::fold_id(id) != e.file_id {
+                    return false;
+                }
+                compared += 1;
+                if compared == PROBED {
+                    break;
+                }
+            }
         }
+        // Nothing to compare: fine for an empty Folder, else the ids are unproven.
+        compared > 0 || batch.is_empty()
     }
 
     /// The record of the Entry at `path` (its own id from `FileIdInfo`), under `parent`.
@@ -87,6 +131,7 @@ mod imp {
         from: &Path,
         from_parent: u64,
         whole_volume: bool,
+        listing: Listing,
         mode: Mode,
         excludes: &[PathBuf],
         ids: &mut Ids,
@@ -115,7 +160,7 @@ mod imp {
             };
             let mut restart = true;
             loop {
-                let batch = match crate::ntfs::read_dir(&dir, restart, &mut buf) {
+                let batch = match crate::ntfs::read_dir(&dir, listing, restart, &mut buf) {
                     Ok(Some(b)) => b,
                     Ok(None) => break,
                     Err(e) if dir_path == from => return Err(e.into()),
@@ -132,7 +177,7 @@ mod imp {
                         continue;
                     }
                     ids.insert(dir_id, &name_bytes(&e.name), e.file_id);
-                    if e.descend() {
+                    if e.descend() && !super::is_snapshot(&child) {
                         stack.push((child, e.file_id));
                     }
                     emit(e.record(dir_id))?;
@@ -149,7 +194,17 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
-    use super::real_ids;
+    use super::{is_snapshot, real_ids};
+
+    #[test]
+    fn only_snapper_snapshots_are_not_entered() {
+        let is = |p: &[&str]| is_snapshot(&p.iter().collect::<std::path::PathBuf>());
+        assert!(is(&["@", ".snapshots", "12", "snapshot"]));
+        assert!(!is(&["@", ".snapshots", "12"]));
+        assert!(!is(&["@", ".snapshots", "new", "snapshot"]));
+        assert!(!is(&["docs", "12", "snapshot"]));
+        assert!(!is(&["snapshot"]));
+    }
 
     #[test]
     fn only_refs_and_btrfs_use_their_own_ids() {
