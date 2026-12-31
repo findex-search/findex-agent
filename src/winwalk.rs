@@ -322,6 +322,12 @@ mod imp {
                     skipped,
                 });
             }
+            // Other ids would index the whole volume a second time under new ids, and its links
+            // between subvolumes with it: rather keep what the Server has and try again later.
+            anyhow::ensure!(
+                !filesystem.eq_ignore_ascii_case("btrfs"),
+                "the driver doesn't list files with their own ids"
+            );
             tracing::info!(root = %root.display(), filesystem, "no usable file ids; using path-based ids");
         }
         let generation = start_watch(root, whole_volume, &excludes);
@@ -381,7 +387,11 @@ mod imp {
             if path == root
                 || !path.starts_with(root)
                 || excludes.iter().any(|x| path.starts_with(x))
-                || path.ancestors().skip(1).any(crate::winids::is_snapshot)
+                || path
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|p| *p != root)
+                    .any(crate::winids::is_snapshot)
             {
                 continue;
             }

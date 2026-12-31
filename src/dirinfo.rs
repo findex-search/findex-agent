@@ -249,6 +249,33 @@ mod tests {
     }
 
     #[test]
+    fn btrfs_chains_have_tags_and_malformed_ones_are_refused() {
+        let raw = |name: &str, attrs: u32, ea: u32, next: u32| {
+            let n: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut b = vec![0u8; (104 + n.len()).next_multiple_of(8)];
+            b[0..4].copy_from_slice(&next.to_le_bytes());
+            b[56..60].copy_from_slice(&attrs.to_le_bytes());
+            b[60..64].copy_from_slice(&u32::try_from(n.len()).unwrap_or(0).to_le_bytes());
+            b[64..68].copy_from_slice(&ea.to_le_bytes());
+            b[96..104].copy_from_slice(&(5u64 << 40 | 0x12c).to_le_bytes());
+            b[104..104 + n.len()].copy_from_slice(&n);
+            b
+        };
+        let mut b = raw("link", ATTR_DIRECTORY | ATTR_REPARSE, 0xA000_000C, 112);
+        b.extend(raw("file", 0x20, 0, 0));
+        let all = parse(&b, Listing::Btrfs).unwrap_or_default();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].classify().0, EntryKind::Link);
+        assert_eq!(all[1].classify().0, EntryKind::File);
+        assert_eq!(parse(&b[..150], Listing::Btrfs), None, "cut short");
+        assert_eq!(
+            parse(&raw("x", 0x20, 0, 96), Listing::Btrfs),
+            None,
+            "overlaps"
+        );
+    }
+
+    #[test]
     fn links_and_cloud_placeholders() {
         let junction = extended(&raw(
             "j",
